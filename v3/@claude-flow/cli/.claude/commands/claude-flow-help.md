@@ -33,7 +33,7 @@ Claude-Flow is the ultimate multi-terminal orchestration platform that revolutio
 
 ### 🧠 Memory Operations
 - `./claude-flow memory store "key" "value"` - Store data
-- `./claude-flow memory query "search"` - Search memory
+- `./claude-flow memory search --query "search"` - Search memory
 - `./claude-flow memory stats` - Memory statistics
 - `./claude-flow memory export <file>` - Export memory
 - `./claude-flow memory import <file>` - Import memory
@@ -91,7 +91,7 @@ npx -y claude-flow@latest init --sparc
 ```
 
 ## 🎯 Best Practices
-- Use `./claude-flow` instead of `npx claude-flow` after initialization
+- Use `./claude-flow` instead of `npx @claude-flow/cli@latest` after initialization
 - Store important context in memory for cross-session persistence
 - Use swarm mode for complex tasks requiring multiple agents
 - Enable monitoring for real-time progress tracking
