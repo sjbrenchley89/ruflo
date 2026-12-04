@@ -59,6 +59,9 @@ export class RaftConsensus extends EventEmitter {
 
   constructor(nodeId: string, config: RaftConfig = {}) {
     super();
+    // awaitConsensus() adds one 'consensus.achieved' listener per in-flight
+    // proposal; uncap so concurrent proposals don't trip MaxListenersExceededWarning.
+    this.setMaxListeners(0);
     this.config = {
       threshold: config.threshold ?? SWARM_CONSTANTS.DEFAULT_CONSENSUS_THRESHOLD,
       timeoutMs: config.timeoutMs ?? SWARM_CONSTANTS.DEFAULT_CONSENSUS_TIMEOUT_MS,
@@ -176,7 +179,10 @@ export class RaftConsensus extends EventEmitter {
     this.peers.delete(peerId);
   }
 
-  async propose(value: unknown): Promise<ConsensusProposal> {
+  async propose(
+    value: unknown,
+    weights?: Map<string, number>
+  ): Promise<ConsensusProposal> {
     if (this.node.state !== 'leader') {
       throw new Error('Only leader can propose values');
     }
@@ -192,6 +198,7 @@ export class RaftConsensus extends EventEmitter {
       timestamp: new Date(),
       votes: new Map(),
       status: 'pending',
+      weights,
     };
 
     // Add to local log
@@ -238,27 +245,33 @@ export class RaftConsensus extends EventEmitter {
   async awaitConsensus(proposalId: string): Promise<ConsensusResult> {
     const startTime = Date.now();
 
-    return new Promise((resolve, reject) => {
-      const checkInterval = setInterval(() => {
-        const proposal = this.proposals.get(proposalId);
-        if (!proposal) {
-          clearInterval(checkInterval);
-          reject(new Error(`Proposal ${proposalId} not found`));
-          return;
-        }
+    const proposal = this.proposals.get(proposalId);
+    if (!proposal) {
+      throw new Error(`Proposal ${proposalId} not found`);
+    }
 
-        if (proposal.status !== 'pending') {
-          clearInterval(checkInterval);
-          resolve(this.createResult(proposal, Date.now() - startTime));
-          return;
-        }
+    if (proposal.status !== 'pending') {
+      return this.createResult(proposal, Date.now() - startTime);
+    }
 
-        if (Date.now() - startTime > (this.config.timeoutMs ?? 30000)) {
-          clearInterval(checkInterval);
-          proposal.status = 'expired';
-          resolve(this.createResult(proposal, Date.now() - startTime));
-        }
-      }, 10);
+    // Resolve from the 'consensus.achieved' event checkConsensus() already emits
+    // on every accept/reject transition, instead of polling this.proposals on a
+    // setInterval (see sibling fixes: UnifiedSwarmCoordinator#3378, MessageBus#3563).
+    return new Promise(resolve => {
+      const onAchieved = (event: { proposalId: string }): void => {
+        if (event.proposalId !== proposalId) return;
+        clearTimeout(timer);
+        this.off('consensus.achieved', onAchieved);
+        resolve(this.createResult(this.proposals.get(proposalId) ?? proposal, Date.now() - startTime));
+      };
+
+      const timer = setTimeout(() => {
+        this.off('consensus.achieved', onAchieved);
+        proposal.status = 'expired';
+        resolve(this.createResult(proposal, Date.now() - startTime));
+      }, this.config.timeoutMs ?? 30000);
+
+      this.on('consensus.achieved', onAchieved);
     });
   }
 
@@ -356,15 +369,34 @@ export class RaftConsensus extends EventEmitter {
       }
     }
 
-    // Legacy in-process path — mutates the local fake peer state.
+    // Legacy in-process path — mutates the local fake peer state. Applies the
+    // same §5.2/§5.4 receiver rules as the transport path above and
+    // handleInboundRaftMessage()'s request-vote branch: adopt a higher term
+    // (resetting votedFor per §5.1), then grant only if not already voted
+    // this term for someone else AND the candidate's log is at least as
+    // up-to-date as the peer's. A bare term comparison with no vote-once or
+    // log check (the prior behavior) lets a stale-log candidate win votes
+    // from a peer that already voted, or whose log is ahead, once enough
+    // failed elections have bumped currentTerm — a real Leader Completeness
+    // safety violation, not just a test-mode shortcut (#4902-class finding).
     const peer = this.peers.get(peerId);
     if (!peer) return false;
     if (this.node.currentTerm > peer.currentTerm) {
-      peer.votedFor = this.node.id;
+      peer.votedFor = undefined;
       peer.currentTerm = this.node.currentTerm;
-      return true;
     }
-    return false;
+    const termOk = this.node.currentTerm >= peer.currentTerm;
+    const notVotedOrSame = peer.votedFor === undefined || peer.votedFor === this.node.id;
+    const peerLast = peer.log[peer.log.length - 1];
+    const peerLastIndex = peerLast ? peerLast.index : 0;
+    const peerLastTerm = peerLast ? peerLast.term : 0;
+    const my = this.lastLogInfo();
+    const logOk = my.term > peerLastTerm || (my.term === peerLastTerm && my.index >= peerLastIndex);
+    const granted = termOk && notVotedOrSame && logOk;
+    if (granted) {
+      peer.votedFor = this.node.id;
+    }
+    return granted;
   }
 
   private becomeLeader(): void {
@@ -414,21 +446,68 @@ export class RaftConsensus extends EventEmitter {
       }
     }
 
-    // Legacy in-process path.
+    // Legacy in-process path — the only path real swarms exercise (no
+    // production call site ever wires a ConsensusTransport; see the
+    // requestVote() comment above). Previously did a bare `peer.log.push(
+    // ...entries)` with no Raft §5.3 Log Matching Property check at all:
+    // no prevLogIndex/prevLogTerm consistency check, no conflict detection,
+    // no idempotency guard. A peer whose log had diverged (e.g. a stale
+    // entry left over from a different term) would get new entries pushed
+    // on top of it, producing a corrupted log with duplicate/conflicting
+    // indices, rather than the Figure 2 AppendEntries receiver rule
+    // (reject until the logs match at prevLogIndex, then delete the
+    // conflicting suffix before appending) — a real Leader Completeness/
+    // Log Matching violation, not just a test-mode shortcut. Disclosed
+    // 2026-11-10, confirmed unchanged 2026-11-25.
     const peer = this.peers.get(peerId);
     if (!peer) return false;
-    if (this.node.currentTerm >= peer.currentTerm) {
-      peer.currentTerm = this.node.currentTerm;
-      peer.state = 'follower';
-      peer.log.push(...entries);
+    if (this.node.currentTerm < peer.currentTerm) return false;
+    peer.currentTerm = this.node.currentTerm;
+    peer.state = 'follower';
+
+    if (entries.length === 0) {
+      // Heartbeat: nothing to append, nothing that can conflict, so this
+      // intentionally skips the log-matching check below. Safe today only
+      // because sendHeartbeats() discards this return value — it is never
+      // used to infer peer health or count toward majority. If a future
+      // caller ever consumes it for that, a diverged peer's heartbeat would
+      // report "success" without that caller detecting the divergence.
       return true;
     }
-    return false;
+
+    // prevLogIndex is the entry immediately preceding the first new one.
+    // The peer's log must already agree with the leader's at that index
+    // (same term) before we touch it — otherwise the peer has diverged and
+    // must be rejected rather than corrupted.
+    const prevIndex = entries[0].index - 1;
+    if (prevIndex > 0) {
+      const leaderPrev = this.node.log.find(e => e.index === prevIndex);
+      const peerPrev = peer.log.find(e => e.index === prevIndex);
+      if (!leaderPrev || !peerPrev || peerPrev.term !== leaderPrev.term) {
+        return false;
+      }
+    }
+
+    for (const e of entries) {
+      const existingIdx = peer.log.findIndex(x => x.index === e.index);
+      if (existingIdx === -1) {
+        peer.log.push(e);
+      } else if (peer.log[existingIdx].term !== e.term) {
+        // Conflicting entry at this index (a stale leftover from a
+        // different term): delete it and everything after, then append
+        // the leader's entry — Figure 2's delete-conflicting-suffix rule.
+        peer.log.splice(existingIdx);
+        peer.log.push(e);
+      }
+      // else: identical entry already present at this index — idempotent
+      // no-op, guards against duplication if appendEntries is ever retried.
+    }
+    return true;
   }
 
   private async replicateToFollowers(entry: RaftLogEntry): Promise<void> {
     const replicationPromises = Array.from(this.peers.keys()).map(
-      peerId => this.appendEntries(peerId, [entry])
+      peerId => this.replicateToPeer(peerId, entry)
     );
 
     const results = await Promise.allSettled(replicationPromises);
@@ -444,6 +523,46 @@ export class RaftConsensus extends EventEmitter {
     }
   }
 
+  /**
+   * Send one new entry to a peer. On the legacy in-process path, a refusal
+   * because the peer's log does not match at prevLogIndex is followed by one
+   * resend of every entry after the last index both logs agree on (Raft's
+   * nextIndex back-off, done in one step because the leader can read the
+   * peer's log directly). Without it, a peer added after the first proposal
+   * — UnifiedSwarmCoordinator adds every agent it registers — starts with an
+   * empty log, refuses every later entry and never catches up, and enough
+   * such peers stop the cluster from committing.
+   */
+  private async replicateToPeer(peerId: string, entry: RaftLogEntry): Promise<boolean> {
+    if (await this.appendEntries(peerId, [entry])) return true;
+    if (this.transport) return false;
+
+    const peer = this.peers.get(peerId);
+    if (!peer || this.node.currentTerm < peer.currentTerm) return false;
+
+    let matchIndex = 0;
+    for (const e of this.node.log) {
+      if (e.index >= entry.index) break;
+      const theirs = peer.log.find(x => x.index === e.index);
+      if (!theirs || theirs.term !== e.term) break;
+      matchIndex = e.index;
+    }
+    const missing = this.node.log.filter(e => e.index > matchIndex && e.index <= entry.index);
+    if (missing.length === 0) return false;
+    return this.appendEntries(peerId, missing);
+  }
+
+  // Dream Cycle 2026-08-24 (swarm): per-voter weight for weighted consensus.
+  // Clamped to [0,1] — a vote can never count for *more* than one unweighted
+  // vote, so the raft safety margin (quorum computed from totalVoters) can
+  // only get harder to satisfy under weighting, never easier/bypassable via
+  // an oversized weight. Missing weights/voter defaults to 1 (flat vote),
+  // reproducing today's behavior exactly when no weights map is supplied.
+  private voteWeight(proposal: ConsensusProposal, voterId: string): number {
+    const w = proposal.weights?.get(voterId) ?? 1;
+    return Math.max(0, Math.min(1, w));
+  }
+
   private async checkConsensus(proposalId: string): Promise<void> {
     const proposal = this.proposals.get(proposalId);
     if (!proposal || proposal.status !== 'pending') {
@@ -451,18 +570,27 @@ export class RaftConsensus extends EventEmitter {
     }
 
     const totalVoters = this.peers.size + 1;
-    const votesReceived = proposal.votes.size;
-    const approvingVotes = Array.from(proposal.votes.values()).filter(
-      v => v.approve
-    ).length;
+    const castVotes = Array.from(proposal.votes.values());
+    const approvingWeight = castVotes
+      .filter(v => v.approve)
+      .reduce((sum, v) => sum + this.voteWeight(proposal, v.voterId), 0);
+    const totalCastWeight = castVotes.reduce(
+      (sum, v) => sum + this.voteWeight(proposal, v.voterId),
+      0
+    );
 
+    // #4458: quorum is never below a strict majority of approvals. The old
+    // floor(n * 0.66) gave 1 for n = 2 and n = 3, so the leader's own
+    // self-vote accepted a proposal even after a peer explicitly rejected it.
+    // A configured threshold can still make quorum stricter, never looser.
     const threshold = this.config.threshold ?? 0.66;
-    const quorum = Math.floor(totalVoters * threshold);
+    const strictMajority = Math.floor(totalVoters / 2) + 1;
+    const quorum = Math.max(strictMajority, Math.floor(totalVoters * threshold));
 
-    if (approvingVotes >= quorum) {
+    if (approvingWeight >= quorum) {
       proposal.status = 'accepted';
       this.emit('consensus.achieved', { proposalId, approved: true });
-    } else if (votesReceived - approvingVotes > totalVoters - quorum) {
+    } else if (totalCastWeight - approvingWeight > totalVoters - quorum) {
       proposal.status = 'rejected';
       this.emit('consensus.achieved', { proposalId, approved: false });
     }
@@ -470,16 +598,19 @@ export class RaftConsensus extends EventEmitter {
 
   private createResult(proposal: ConsensusProposal, durationMs: number): ConsensusResult {
     const totalVoters = this.peers.size + 1;
-    const approvingVotes = Array.from(proposal.votes.values()).filter(
-      v => v.approve
-    ).length;
+    const castVotes = Array.from(proposal.votes.values());
+    const approvingWeight = castVotes
+      .filter(v => v.approve)
+      .reduce((sum, v) => sum + this.voteWeight(proposal, v.voterId), 0);
+    const totalCastWeight = castVotes.reduce(
+      (sum, v) => sum + this.voteWeight(proposal, v.voterId),
+      0
+    );
 
     return {
       proposalId: proposal.id,
       approved: proposal.status === 'accepted',
-      approvalRate: proposal.votes.size > 0
-        ? approvingVotes / proposal.votes.size
-        : 0,
+      approvalRate: totalCastWeight > 0 ? approvingWeight / totalCastWeight : 0,
       participationRate: proposal.votes.size / totalVoters,
       finalValue: proposal.value,
       rounds: 1,
