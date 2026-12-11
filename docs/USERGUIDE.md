@@ -213,7 +213,7 @@ curl -fsSL https://cdn.jsdelivr.net/gh/ruvnet/ruflo@main/scripts/install.sh | ba
 npx ruflo@latest init wizard
 ```
 
-> **New to Ruflo?** You don't need to learn 310+ MCP tools or 26 CLI commands. After running `init`, just use Claude Code normally — the hooks system automatically routes tasks to the right agents, learns from successful patterns, and coordinates multi-agent work in the background. The advanced tools exist for fine-grained control when you need it.
+> **New to Ruflo?** You don't need to learn 406 MCP tools or 61 CLI commands. After running `init`, just use Claude Code normally — the hooks system automatically routes tasks to the right agents, learns from successful patterns, and coordinates multi-agent work in the background. The advanced tools exist for fine-grained control when you need it.
 
 ---
 ### Key Capabilities
@@ -260,12 +260,12 @@ Agents organize into swarms led by queens that coordinate work, prevent drift, a
 | Coordination | Queen, Swarm, Consensus | Manages agent teams (Raft, Byzantine, Gossip) |
 | Drift Control | Hierarchical topology, Checkpoints | Prevents agents from going off-task |
 | Hive Mind | Queen-led hierarchy, Collective memory | Strategic/tactical/adaptive queens coordinate workers |
-| Consensus | Byzantine, Weighted, Majority | Fault-tolerant decisions (2/3 majority for BFT) |
+| Consensus | Byzantine, Raft, Gossip, CRDT, Quorum | Fault-tolerant decisions (2/3 majority for BFT) |
 
 **Hive Mind Capabilities:**
 - 🐝 **Queen Types**: Strategic (planning), Tactical (execution), Adaptive (optimization)
 - 👷 **8 Worker Types**: Researcher, Coder, Analyst, Tester, Architect, Reviewer, Optimizer, Documenter
-- 🗳️ **3 Consensus Algorithms**: Majority, Weighted (Queen 3x), Byzantine (f < n/3)
+- 🗳️ **5 Consensus Algorithms**: Byzantine (f < n/3), Raft (leader-elected), Gossip (eventually consistent), CRDT (conflict-free), Quorum (configurable threshold)
 - 🧠 **Collective Memory**: Shared knowledge, LRU cache, SQLite persistence with WAL
 - ⚡ **Performance**: Fast batch spawning with parallel agent coordination
 
@@ -578,6 +578,93 @@ Install Ruflo as a native Claude Code plugin -- adds skills, commands, agents, a
 
 After installing, new `/slash-commands` and agent types are available immediately. Run `/reload-plugins` if needed.
 
+### Terminal UI (optional)
+
+The Claude Code console (`/ruflo`) stays the main way to use Ruflo. If you are not in Claude Code, `ruflo tui` shows the same pages in any terminal, in the console's own look: the Classic BBS block-letter titles by default, or Orbital with its globe, and the pictures of the pages (the swarm graph, gauges and charts) drawn as colour and moving at the console's own speed. It is optional: nothing else depends on it.
+
+<p align="center"><img src="assets/ruflo-tui-walkthrough.svg" width="100%" alt="Looping recording of ruflo tui with its pictures: Overview and Cost in the Classic BBS look, the Orbital look moving, the Swarm graph and Events, then Swarm in a small 80 by 24 window. Sample project and sample agents only."></p>
+
+*The recording is a real run in a throwaway sample project, so some pages say `n/a` or "none yet".*
+
+**Requirements:** Node.js 20 or later and `ruflo` 3.56.7 or later (`npx ruflo@latest tui`). Use `ruflo` or `@claude-flow/cli`: `npx claude-flow tui` does not ship the bundle and says so.
+
+```bash
+npx ruflo tui                       # open it in this terminal
+npx ruflo tui --view swarm          # start on a page: overview | cost | swarm | events | missions | ai
+npx ruflo tui --look orbital        # the look: bbs (default, as in the console) | orbital | plain
+npx ruflo tui --fps 12              # frames per second for moving pictures, 0-30 (default 8; 0 draws them still)
+npx ruflo tui --no-anim             # draw the pictures still (same as --fps 0)
+npx ruflo tui --no-pictures         # the words of each picture only
+npx ruflo tui --boot                # play the look's start-up screen first
+npx ruflo tui --mouse               # click a page in the bar, scroll with the wheel (every action also has a key)
+npx ruflo tui --view federation     # open on any console page, not only the first six
+npx ruflo tui --plain | head -40    # print one plain frame and exit 0 (scripts, CI; the plain look, no colour)
+```
+
+**Pictures and colour.** Pictures are drawn in 24-bit colour when your terminal says it has it (`COLORTERM=truecolor`) and in the nearest of 256 otherwise. With `NO_COLOR`, `TERM=dumb`, `--no-pictures`, or a window narrower than 44 columns, each picture is replaced by the words it stands for. Moving pictures redraw only the rows that changed, pause while the terminal reports it is behind another window (terminals that send focus reports), and a slow terminal skips frames rather than queueing them. A look is the console's own, so the Orbital globe and masthead are the same drawings Claude Code shows.
+
+Without a terminal and without `--plain`, `tui` prints a one-line hint and exits 2.
+
+| Key | Does |
+|---|---|
+| `1`–`6`, or `o` `c` `s` `e` `m` `a` | Go to a page (Overview, Cost, Swarm, Events, Missions, AI) |
+| `Tab` / `Shift-Tab` | Next / previous page |
+| `j` `k` or the arrow keys | Scroll |
+| `r` | Read the files again |
+| `t` | Next look: Classic BBS, Orbital, plain |
+| `0` | The main menu: the console's board, with each entry's key (press it to open that page) |
+| `:` or `/` | Go to any page by name, id or key: `settings`, `go federation`, `terminal` |
+| `Esc` or Backspace | Back to the page you were on |
+| `y` / `n` | Only while a confirm card is on screen: `y` runs the command it shows, `n` or `Esc` drops it |
+| `q` or `Ctrl-C` | Quit |
+
+**What each page shows.** It reads Ruflo's own files and the CLI's output in the current project, and says `n/a` for anything it cannot measure.
+
+- **Overview:** setup steps, health findings and the subsystems.
+- **Cost:** budget and spend across Claude Code and Codex. Missing cost reports are not counted as zero.
+- **Swarm:** topology, agents and the hive-mind.
+- **Events:** swarm, claim, memory and mod events. History is kept only when the `eventsPersist` option is on.
+- **Missions:** the mission record, read-only. Missions are made from a goal in the Claude Code console.
+- **AI (optional):** ask Codex or OpenRouter a question. This is the only page that can send anything, and it always asks first.
+
+**The AI page asks first.** Typing a question and pressing Enter does not send it. It shows a card with exactly what would go out, and only a lone `y` (or a second Enter) while that card is on screen sends it. `n` cancels, and an unanswered card expires after 60 seconds. This is a real card:
+
+```text
+Ask first, #1: this goes to OpenRouter
+POST https://openrouter.ai/api/v1/chat/completions  Authorization: Bearer ‹from
+$OPENROUTER_API_KEY› {"model":"openrouter/auto","messages":[{"role":"user","content":"Summarize
+what my agents did today"}],"usage":{"include":true}}
+The key is read from the named variable, sent in one header and never shown or stored. Metered by the provider.
+y sends it · n cancels · it expires in 59 s
+```
+
+- **Keys on this page:** typing is text, so `Esc` hands the keys back to the page keys. `Ctrl-T` switches between Codex and OpenRouter, `Ctrl-S` stops a running answer, and `Ctrl-C` quits.
+- **Codex** runs only as the pinned `0.162.0` release found under `~/.codex/packages/standalone/releases`, read-only. It never uses the `current` link or `PATH` (0.162.1 crashes). If that release is not installed the page says so.
+- **OpenRouter** needs `OPENROUTER_API_KEY` in your environment. The key is named by its variable and never shown. Requests go only to `https://openrouter.ai` and to the HTTPS hosts you name with `--convo-targets` (or `RUFLO_TUI_CONVO_TARGETS`, syntax `endpoint:<name>=<https-base-url>|<KEY_ENV>|<model>;...`), with no redirects. `--model` picks the model (default `openrouter/auto`), and `--max-spend-usd` stops sending once the provider-reported spend reaches the cap (default `0.5`).
+- `--no-ai` turns the AI page off.
+
+**Limits.** It reads files and changes nothing, except what you ask for by name and confirm with a single `y` on the console card, and the AI page after its own card. Tested on Linux in tmux with Node 22; Windows, macOS and Node 20 are untested. The animation was measured on Linux: at 8 frames per second it used about 2–3% of one core and 14–80 KB/s of terminal output depending on the look and window size (Orbital on a 200 by 50 window is the heaviest), and 30 frames per second about 9% and 230 KB/s. **Every console page opens here** (33 of them, from the main menu `0` or the go prompt `:`), each with the console's own body. What changes is recorded per page in ADR-489: most are read-only here because their action buttons wait for the confirm gate (the next stage); the Room needs a Claude Code session and says so on one screen; the console's terminal is this shell's AI page. **Actions.** The go prompt (`:`) also takes an action by name, such as `swarm-stop` or `evolve plan`: a read runs at once; a change shows the console's confirm card (who asked, the exact command, what it will do) pinned under the bar, and only a single `y` runs it, and only when the whole card fits on screen. A paste, Enter or a card cut off by a small window runs nothing. Settings cannot be changed here yet. On the menu the console's keys work (`b` Hive-Mind, `9` Memory Lab, …; `q` still quits and `p` is the go prompt), so a letter there is not the page-bar letter. Design and decisions: [ADR-489](../v3/docs/adr/ADR-489-ruflo-tui-standalone-console.md).
+
+**In Claude Code**, the same console has an optional Orbital look and a Theme Studio: run `/ruflo themes`. See the [console README](../plugins/ruflo-console/README.md#orbital-theme).
+
+### Managed cloud agents (optional, opt-in)
+
+Besides local WASM agents (`wasm_agent_*`), `ruflo-agent` can run an agent in Anthropic's cloud through the Claude Managed Agents beta (`managed_agent_*`). It needs `ANTHROPIC_API_KEY` (or `CLAUDE_API_KEY`) and Managed Agents beta access; without a key every tool says so and nothing is called. Local WASM agents need neither.
+
+**Dynamic workflows.** A cloud agent can start a workflow of parallel workers. You opt in per agent with `dynamicWorkflows: true` and a mandatory `budgetCents` (an integer US-cents string; requests already in flight can overshoot). Networking is limited, and `predefinedAgents` restricts which workers may run. Provider completion is **not** correctness: results come back as `verification: "unverified"`, so inspect worker threads and run your own tests before keeping anything.
+
+**In the console.** Managed sessions appear on the Workflows page with their reported budget, blockers and worker counts (Learning shows advisory evidence). Showing them makes no provider calls. A session that is running or rescheduling reads as running; one stopped at its budget or waiting for an action reads as active, not finished. Inspect, interrupt and terminate are palette entries bound to one session and use the same confirm card as every other change.
+
+**Host settings (all off by default).**
+
+| Setting | What it turns on |
+|---|---|
+| `RUFLO_MANAGED_CONTROL=1` + `RUFLO_MANAGED_CONTROL_SESSIONS=sesn_a,sesn_b` | `managed_agent_control` and `managed_agent_interrupt` act only on the listed sessions, after a fresh read of the provider's state. Once set, `managed_agent_terminate` obeys the same list and deletes only that session's own environment. |
+| `RUFLO_MANAGED_LEARNING=1` + `RUFLO_MANAGED_VERIFIER_PUBLIC_KEY` | Verified advisory learning: signed outcomes are checked against your public key, unsigned ones stay quarantined, and a bounded feedback cycle can recommend a strategy. Nothing changes routing by itself. |
+| `RUFLO_MANAGED_AGENTS_BASE_URL` | Operator-only override of the API origin (an HTTPS origin, no credentials, path or redirects). It is never a tool argument, so a prompt cannot point your API key somewhere else. |
+
+**Limits worth knowing.** The verifier signs observations with a key that sits in the same user account as the checks it runs, so only run checks that **you** wrote, never ones an agent produced. After a crash a lock file can be left behind; remove it by hand once no ruflo process is running. Live execution against the provider has not been exercised in this release. The full list is in [ADR 0004](../plugins/ruflo-agent/docs/adrs/0004-verified-learning-and-console.md#amendment-independent-review-and-known-limits-2026-10-25); the plugin's tools are in the [ruflo-agent README](../plugins/ruflo-agent/README.md).
+
 <details>
 <summary>🤖 <strong>OpenAI Codex CLI Support</strong> — Full Codex integration with self-learning</summary>
 
@@ -732,6 +819,56 @@ The **Intelligence Loop** (ADR-050) automates this cycle through hooks. Each ses
 
 </details>
 
+<details>
+<summary>🛰️ <strong>Google Antigravity CLI (agy) Support</strong> — hooks, rules and MCP for <code>agy</code></summary>
+
+Ruflo can run its learning hooks and MCP tools inside Google's Antigravity CLI (`agy`). agy reads a project's `.agents/` folder, and `init --antigravity` fills it.
+
+```bash
+# Set up the current project for agy (alias: --agy)
+npx ruflo@latest init --antigravity
+
+# Preview without writing anything
+npx ruflo@latest init --antigravity --dry-run
+
+# Also register Ruflo's MCP server with agy
+npx ruflo@latest init --antigravity --antigravity-mcp
+```
+
+**What it writes**
+
+| File | Purpose |
+|------|---------|
+| `.agents/hooks.json` | A hook set named `ruflo`. Any other hook sets already in the file are kept. |
+| `.agents/ruflo/ruflo-hook.cjs` | The hook script the `ruflo` set runs. It is refreshed on every run. |
+| `.agents/rules/ruflo.md` | Tells agy what Ruflo provides and how to call it. It is kept if you edited it; use `--force` to replace it. |
+| `.agents/skills/<name>/` | Ruflo's 12 core skills (swarm, hooks, verification, graph-mincut, injection-defense, …). agy loads them with no extra setup. Skills you edited are kept unless you pass `--force`. |
+
+**What the hooks record**
+
+| agy event | Tool | Ruflo hook |
+|-----------|------|------------|
+| `PreToolUse` | `run_command` / file-writing tools | `modify-bash` / `modify-file` |
+| `PostToolUse` | `run_command` | `post-command`, with the command, exit code and success |
+| `PostToolUse` | `write_file`, `replace_file_content`, … | `post-edit`, with the file path and success |
+| `Stop` | — | `session-end` |
+
+The hooks never block a tool call. Each one takes about 20 ms, and a missing hook script exits quietly.
+
+**Two things to know about agy**
+
+- **Trust the folder.** agy loads a workspace's hooks only when the folder is trusted. Trust it when agy asks. For a single headless run, pass `--settings '{"trustedWorkspaces":["/path/to/project"]}'`, which does not change your saved settings.
+- **MCP servers are per-user.** `agy mcp add` writes `~/.gemini/config/mcp_config.json`, not the project. That's why registering needs `--antigravity-mcp`; without it, init prints the exact `agy mcp add ruflo -- …` command. Check it with `agy mcp list`.
+
+**Other ways in**
+
+- `agy plugin install` of the `ruflo-core` Claude Code plugin works too. agy converts it, and the hook script reads agy's events the same way.
+- `npx ruflo@latest init --codex` adds the full skill set to `.agents/skills/`.
+
+**Check it end to end:** from a Ruflo checkout, `node scripts/e2e-antigravity.mjs` sets up a temp project, runs one headless `agy -p` session, and checks that every hook fired and that agy loaded the skills. It uses one small model turn, and it prints `SKIP` when agy isn't installed.
+
+</details>
+
 ### Basic Usage
 
 ```bash
@@ -768,8 +905,8 @@ The `--add-missing` flag automatically detects and installs new skills, agents, 
 Add ruflo as an MCP server for seamless integration:
 
 ```bash
-# Add ruflo MCP server to Claude Code
-claude mcp add ruflo -- npx -y ruflo@latest mcp start
+# Add ruflo MCP server to Claude Code (canonical key is claude-flow — #2206)
+claude mcp add claude-flow -- npx -y ruflo@latest mcp start
 
 # Verify installation
 claude mcp list
@@ -1295,11 +1432,11 @@ Restart Claude Desktop after saving. Look for the MCP indicator (hammer icon) in
 <summary>⌨️ <strong>Claude Code (CLI)</strong></summary>
 
 ```bash
-# Add via CLI (recommended)
-claude mcp add ruflo -- npx ruflo@latest mcp start
+# Add via CLI (recommended; canonical key is claude-flow — #2206)
+claude mcp add claude-flow -- npx ruflo@latest mcp start
 
 # Or add with environment variables
-claude mcp add ruflo \
+claude mcp add claude-flow \
   --env ANTHROPIC_API_KEY=sk-ant-... \
   -- npx ruflo@latest mcp start
 
@@ -1402,6 +1539,10 @@ Click **Refresh** in the MCP settings to connect. Windsurf supports up to 100 MC
 <details>
 <summary>🤖 <strong>ChatGPT</strong></summary>
 
+**RuFlo Federation plugin (no server to run):** Ruflo is available in ChatGPT as a plugin. Open [RuFlo Federation in ChatGPT](https://chatgpt.com/plugins/plugin_asdk_app_6ab674ff53c48191bb37040c343e31f3) and add it to your workspace. It connects to the hosted endpoint `https://x.ruv.io/chatgpt/mcp` with OAuth 2.0 (PKCE) and exposes 12 tools for federation status, audit, publishing and work triage; administrative membership tools and secret-bearing inputs are not exposed. Submission details are in [`chatgpt-plugin/`](../chatgpt-plugin/README.md).
+
+**Or connect your own MCP server.**
+
 **Requires:** ChatGPT Pro or Plus subscription with Developer Mode enabled
 
 **Setup:**
@@ -1487,32 +1628,26 @@ All configurations support these environment variables:
 | `OPENAI_API_KEY` | OpenAI API key | Optional (for GPT models) |
 | `GOOGLE_API_KEY` | Google AI API key | Optional (for Gemini) |
 | `CLAUDE_FLOW_LOG_LEVEL` | Logging level (debug, info, warn, error) | Optional |
-| `CLAUDE_FLOW_TOOL_GROUPS` | MCP tool groups to enable (comma-separated) | Optional |
-| `CLAUDE_FLOW_TOOL_MODE` | Preset tool mode (develop, pr-review, devops, etc.) | Optional |
+| `CLAUDE_FLOW_MCP_TOOLS` | MCP tools to advertise (comma-separated selectors, or `all`) | Optional |
 
-#### MCP Tool Groups
+#### Limiting MCP Tools
 
-Control which MCP tools are loaded to reduce latency and token usage:
+By default the MCP server advertises every tool. Some MCP clients send every advertised schema with every model request, so a smaller set saves tokens. Set `CLAUDE_FLOW_MCP_TOOLS`, or pass `--tools` to `mcp start`:
 
 ```bash
-# Enable specific tool groups
-export CLAUDE_FLOW_TOOL_GROUPS=implement,test,fix,memory
+# Only memory tools
+export CLAUDE_FLOW_MCP_TOOLS=memory
 
-# Or use a preset mode
-export CLAUDE_FLOW_TOOL_MODE=develop
+# Several categories
+export CLAUDE_FLOW_MCP_TOOLS=memory,swarm,agent,hooks
+
+# Same thing as a flag
+npx ruflo@latest mcp start --tools memory,swarm,agent,hooks
 ```
 
-**Available Groups:** `create`, `issue`, `branch`, `implement`, `test`, `fix`, `optimize`, `monitor`, `security`, `memory`, `all`, `minimal`
+Each selector matches a tool category, a tool-name prefix (`memory` matches `memory_store`), or an exact tool name. `all`, or leaving it unset, advertises everything. Only the advertised list shrinks; the tools stay registered. `ruflo doctor` suggests this variable when schema overhead is high.
 
-**Preset Modes:**
-| Mode | Groups | Use Case |
-|------|--------|----------|
-| `develop` | create, implement, test, fix, memory | Active development |
-| `pr-review` | branch, fix, monitor, security | Code review |
-| `devops` | create, monitor, optimize, security | Infrastructure |
-| `triage` | issue, monitor, fix | Bug triage |
-
-**Precedence:** CLI args (`--tools=X`) > Environment vars > Config file > Default (all)
+> **Planned, not implemented:** workflow-based tool groups (`CLAUDE_FLOW_TOOL_GROUPS`) and preset modes (`CLAUDE_FLOW_TOOL_MODE`, e.g. `develop`, `pr-review`) are a feature request, [#952](https://github.com/ruvnet/ruflo/issues/952). Those variables have no effect today; use `CLAUDE_FLOW_MCP_TOOLS`.
 
 ### Security Best Practices
 
@@ -1614,13 +1749,13 @@ chain.verify(envelope); // true — tamper-evident
 
 ### Documentation
 
-- [Architecture Overview](v3/@claude-flow/guidance/docs/guides/architecture-overview.md)
-- [Getting Started](v3/@claude-flow/guidance/docs/guides/getting-started.md)
-- [Enforcement Gates Tutorial](v3/@claude-flow/guidance/docs/tutorials/enforcement-gates.md)
-- [Proof Audit Trail](v3/@claude-flow/guidance/docs/tutorials/proof-audit-trail.md)
-- [Multi-Agent Security](v3/@claude-flow/guidance/docs/guides/multi-agent-security.md)
-- [API Quick Reference](v3/@claude-flow/guidance/docs/reference/api-quick-reference.md)
-- [Full README](v3/@claude-flow/guidance/README.md)
+- [Architecture Overview](../v3/@claude-flow/guidance/docs/guides/architecture-overview.md)
+- [Getting Started](../v3/@claude-flow/guidance/docs/guides/getting-started.md)
+- [Enforcement Gates Tutorial](../v3/@claude-flow/guidance/docs/tutorials/enforcement-gates.md)
+- [Proof Audit Trail](../v3/@claude-flow/guidance/docs/tutorials/proof-audit-trail.md)
+- [Multi-Agent Security](../v3/@claude-flow/guidance/docs/guides/multi-agent-security.md)
+- [API Quick Reference](../v3/@claude-flow/guidance/docs/reference/api-quick-reference.md)
+- [Full README](../v3/@claude-flow/guidance/README.md)
 
 </details>
 
@@ -1689,9 +1824,11 @@ The Hive Mind system implements queen-led hierarchical coordination where strate
 
 | Algorithm | Voting | Fault Tolerance | Best For |
 |-----------|--------|-----------------|----------|
-| **Majority** | Simple democratic | None | Quick decisions |
-| **Weighted** | Queen 3x weight | None | Strategic guidance |
 | **Byzantine** | 2/3 supermajority | f < n/3 faulty | Critical decisions |
+| **Raft** | Leader-elected | f < n/2 faulty | Strongly-consistent state |
+| **Quorum** | Configurable (majority / supermajority / unanimous) | Threshold-dependent | Tunable agreement |
+| **Gossip** | Epidemic | Eventually consistent | Large peer networks |
+| **CRDT** | Conflict-free merge | Partition-tolerant | Distributed shared state |
 
 **Collective Memory Types:**
 - `knowledge` (permanent), `context` (1h TTL), `task` (30min TTL), `result` (permanent)
@@ -1707,6 +1844,8 @@ npx ruflo hive-mind metrics                 # Performance metrics
 npx ruflo hive-mind memory                  # Collective memory stats
 npx ruflo hive-mind sessions                # List active sessions
 ```
+
+**Access control (ADR-476).** Local use needs nothing extra: `hive-mind init`, the stdio MCP server, `ruflo mcp exec` and the CLI subcommands manage their own hive. `init` writes `.claude-flow/hive-mind/bootstrap.secret` (0600) and never prints or returns the hive token. Clients that reach the MCP server over **HTTP/WebSocket** are refused for `init`, `spawn`, `consensus` propose/vote, `broadcast`, `shutdown`, `join`, `leave`, `memory` set/delete and `optimize-memory` unless the operator hands them the secret: set `RUFLO_HIVE_BOOTSTRAP_SECRET` (16+ chars) on the server, then send it as `bootstrapSecret` in each call. If you bridge a stdio server onto a network, set `RUFLO_HIVE_REQUIRE_AUTH=1`. Against a local agent that can read the project directory this is a speed bump, not a boundary.
 
 **Performance:** Fast batch spawning with parallel agent coordination
 
@@ -1856,7 +1995,6 @@ Install these optional plugins to extend Ruflo capabilities:
 
 | Plugin | Version | Description | Install Command |
 |--------|---------|-------------|-----------------|
-| **@claude-flow/plugin-agentic-qe** | 3.0.0-alpha.2 | Quality Engineering with 58 AI agents across 12 DDD contexts. TDD, coverage analysis, security scanning, chaos engineering, accessibility testing. | `npm install @claude-flow/plugin-agentic-qe` |
 | **@claude-flow/plugin-prime-radiant** | 0.1.4 | Mathematical AI interpretability with 6 engines: sheaf cohomology, spectral analysis, causal inference, quantum topology, category theory, HoTT proofs. | `npm install @claude-flow/plugin-prime-radiant` |
 | **@claude-flow/plugin-gastown-bridge** | 0.1.0 | Gas Town orchestrator integration with WASM-accelerated formula parsing (instant (regex-based, no LLM call)), Beads sync, convoy management, and graph analysis. 20 MCP tools. | `npx ruflo@latest plugins install -n @claude-flow/plugin-gastown-bridge` |
 | **@claude-flow/teammate-plugin** | 1.0.0-alpha.1 | Native TeammateTool integration for Claude Code v2.1.19+. BMSSP WASM acceleration, rate limiting, circuit breaker, semantic routing. 21 MCP tools. | `npx ruflo@latest plugins install -n @claude-flow/teammate-plugin` |
@@ -1886,12 +2024,7 @@ Install these optional plugins to extend Ruflo capabilities:
 | **@claude-flow/plugin-quantum-optimizer** | 0.1.0 | Quantum-inspired optimization (QAOA, VQE, quantum annealing). Combinatorial optimization, Grover search, tensor networks. | `npm install @claude-flow/plugin-quantum-optimizer` |
 | **@claude-flow/plugin-hyperbolic-reasoning** | 0.1.0 | Hyperbolic geometry for hierarchical reasoning. Poincaré embeddings, tree-like structure analysis, taxonomic inference. | `npm install @claude-flow/plugin-hyperbolic-reasoning` |
 
-**Agentic-QE Plugin Features:**
-- 58 specialized QE agents across 13 bounded contexts
-- 16 MCP tools: `aqe/generate-tests`, `aqe/tdd-cycle`, `aqe/analyze-coverage`, `aqe/security-scan`, `aqe/chaos-inject`, etc.
-- London-style TDD with red-green-refactor cycles
-- O(log n) coverage gap detection with Johnson-Lindenstrauss
-- OWASP/SANS compliance auditing
+**Quality Engineering (Agentic QE):** the in-repo `@claude-flow/plugin-agentic-qe` shim has been retired. Use the maintained [`agentic-qe`](https://www.npmjs.com/package/agentic-qe) package (`npx agentic-qe init`), or install its Claude Code plugin `agentic-qe-fleet` from the `agentic-qe` marketplace ([proffesor-for-testing/agentic-qe](https://github.com/proffesor-for-testing/agentic-qe)).
 
 **Prime-Radiant Plugin Features:**
 - 6 mathematical engines for AI interpretability
@@ -1922,9 +2055,6 @@ Install these optional plugins to extend Ruflo capabilities:
 - **Hyperbolic Reasoning**: 5 tools for Poincaré embeddings, tree inference, taxonomic analysis
 
 ```bash
-# Install Quality Engineering plugin
-npm install @claude-flow/plugin-agentic-qe
-
 # Install AI Interpretability plugin
 npm install @claude-flow/plugin-prime-radiant
 
@@ -2117,8 +2247,8 @@ Workers run automatically based on context, or dispatch manually via MCP tools.
 | **TestGaps** | `testgaps` | Test coverage analysis | Code changes without tests |
 
 ```bash
-npx ruflo@latest worker dispatch --trigger audit --context "./src"
-npx ruflo@latest worker status
+npx ruflo@latest hooks worker dispatch --trigger audit --context "./src"
+npx ruflo@latest hooks worker status
 ```
 
 </details>
@@ -2434,7 +2564,8 @@ ruflo ruvector backup --output ./backup.sql
 | **Queen Types** | Strategic, Tactical, Adaptive | Research/planning, execution, optimization |
 | **Worker Types** | 8 specialized agents | researcher, coder, analyst, tester, architect, reviewer, optimizer, documenter |
 | **Byzantine Consensus** | Fault-tolerant agreement | f < n/3 tolerance (2/3 supermajority) |
-| **Weighted Consensus** | Queen 3x voting power | Strategic guidance with democratic input |
+| **Raft Consensus** | Leader-elected agreement | f < n/2 tolerance, strongly-consistent state |
+| **Quorum Consensus** | Configurable voting threshold | Majority / supermajority / unanimous |
 | **Collective Memory** | Shared pattern storage | 8 memory types with TTL, LRU cache, SQLite WAL |
 | **Specialist Spawning** | Domain-specific agents | Security, performance, etc. |
 | **Adaptive Topology** | Dynamic structure changes | Load-based optimization, auto-scaling |
@@ -2585,6 +2716,30 @@ Claude Code pipes JSON session data via **stdin** to the statusline script after
 | `💾 512MB` | Memory usage | Node.js process RSS |
 | `🧠 15%` | Intelligence score | Pattern count from AgentDB |
 | `📦 AgentDB ●1.2K` | AgentDB vector count | File size estimate (`size / 2KB`) |
+
+**Customizing the cost segment:**
+
+`cost.total_cost_usd` is a client-side estimate from Claude Code that *may differ from your actual bill* and, on subscription plans, does not reflect out-of-pocket spend. Two environment variables let you relabel or remove the segment (the default is unchanged):
+
+| Variable | Effect | Example |
+|----------|--------|---------|
+| `RUFLO_STATUSLINE_COST_SYMBOL` | Overrides the leading `$`. Set to an empty string to show the number alone. | `RUFLO_STATUSLINE_COST_SYMBOL=⚡` → `⚡1.30` |
+| `RUFLO_STATUSLINE_HIDE_COST` | `1`/`true`/`yes`/`on` removes the segment entirely. | `RUFLO_STATUSLINE_HIDE_COST=1` |
+
+Set them in the `env` block of `.claude/settings.json` — Claude Code applies it to every session and to the statusline subprocess, and unlike hand-editing the helper it survives `npx ruflo@latest init --update`:
+
+```json
+{
+  "statusLine": { "type": "command", "command": "node .claude/helpers/statusline.cjs" },
+  "env": { "RUFLO_STATUSLINE_COST_SYMBOL": "⚡" }
+}
+```
+
+Or export them in your shell profile before launching Claude Code:
+
+```bash
+export RUFLO_STATUSLINE_COST_SYMBOL=⚡   # or: export RUFLO_STATUSLINE_HIDE_COST=1
+```
 
 **Setup (Automatic):**
 
@@ -2826,6 +2981,7 @@ Run `npx ruflo@latest doctor` to diagnose and fix common issues.
 | **MCP servers** | Responsive | ✅ Restarts unresponsive servers |
 | **Disk space** | >100MB free | ❌ Manual cleanup required |
 | **TypeScript** | Installed | ✅ Installs if missing |
+| **Native addon headers** | No `better-sqlite3` built against Node 24.19+ headers while running Node 24.19–24.21 | ❌ See below |
 
 **Commands:**
 
@@ -2842,6 +2998,14 @@ npx ruflo@latest doctor --component memory
 # Verbose output
 npx ruflo@latest doctor --verbose
 ```
+
+**Node 24.19–24.21 abort (#4055).** A native addon compiled against Node 24.19+ headers can abort the process with `Assertion failed: (env) != nullptr` in `node::RemoveEnvironmentCleanupHook` (nodejs/node#65446; the fix, PR #65943, is in no release through 24.21.0). Prebuilt binaries are not affected, only copies compiled locally, which carry a `build/config.gypi` naming the headers they used. `doctor --component native-addon` reads those files (it never loads an addon) and lists each affected copy. Workarounds, any one of:
+
+- run Node 22, or Node 24.18.1, or a Node release that contains the fix;
+- rebuild the listed copy against older headers: `cd <copy> && npx node-gyp rebuild --release --nodedir=<node 24.18.1 headers>`;
+- install the 12.x prebuilt in the project: `npm install better-sqlite3@12`.
+
+ruflo opens AgentDB through its own prebuilt 12.x copy (since 3.56.4), so a flagged nested copy under `agentdb` or `agentic-flow` matters only to code that loads it directly. npm ignores `overrides` in a dependency's package.json, so the nested 11.x copies cannot be removed from inside the published package.
 
 **Output Example:**
 
@@ -2996,10 +3160,14 @@ Real-world scenarios and pre-built workflows for common tasks.
 
 ## 🧠 Infinite Context & Memory Optimization
 
-Ruflo eliminates Claude Code's context window ceiling with a real-time memory management system that archives, optimizes, and restores conversation context automatically.
+This section describes an experimental context-archiving helper that lives in the ruflo repository. It is **not** part of what `npx ruflo init` installs; see the note inside the section.
 
 <details>
 <summary>♾️ <strong>Context Autopilot</strong> — Never lose context to compaction again</summary>
+
+> **Not installed by `ruflo init`.** The helper this section describes, `.claude/helpers/context-persistence-hook.mjs`, exists only in the [ruflo repository](https://github.com/ruvnet/ruflo/blob/main/.claude/helpers/context-persistence-hook.mjs). It is not in the npm package, `init` never writes it, and no hook in `init`'s settings (or in the repository's own `.claude/settings.json`) calls it, so nothing reads the `CLAUDE_FLOW_CONTEXT_AUTOPILOT` settings below and the `status` command fails with "module not found" in a normal project. What `init` does wire is simpler: both `PreCompact` matchers (`manual` and `auto`) run `hook-handler.cjs session-end`, which ends the session before compaction and does not block it.
+>
+> Treat the rest of this section as a design description (ADR-051), not a shipped feature. The helper takes the subcommands `user-prompt-submit`, `pre-compact`, `session-start` and `status`, and needs `better-sqlite3` for the SQLite tier. Wiring it into your own hooks by hand is untested. (Not to be confused with `ruflo autopilot`, the unrelated swarm-completion command, which does ship.)
 
 ### The Problem
 
@@ -3602,7 +3770,11 @@ npx ruflo@latest memory export --include-embeddings --output ./full-export.json
 npx ruflo@latest config export --scope project --output ./agent-configs.json
 
 # Export session state
-npx ruflo@latest session export --session-id "my-session" --output ./session.json
+npx ruflo@latest session export "my-session" --format json --output ./session.json
+
+# Compress a JSON backup and import it later (gzip is detected from the file bytes)
+npx ruflo@latest session export "my-session" --format json --compress --output ./session.json.gz
+npx ruflo@latest session import ./session.json.gz
 ```
 
 ### Import Commands
@@ -3656,10 +3828,12 @@ Discover and install community plugins from the **live IPFS registry** with 19 o
 |---------|-------------|
 | `plugins list` | List available plugins with live ratings |
 | `plugins rate` | Rate a plugin (1-5 stars) |
-| `transfer plugin-search` | Search plugins by type or category |
-| `transfer plugin-info` | Get plugin details and dependencies |
-| `transfer plugin-featured` | Browse featured plugins |
-| `transfer plugin-official` | List official/verified plugins |
+| `plugins search` | Search plugins by query, type or category |
+| `plugins info` | Get plugin details and dependencies |
+| `plugins list --featured` | Browse featured plugins |
+| `plugins list --official` | List official/verified plugins |
+
+There is no `ruflo transfer` command. The same lookups are available from Claude Code as the MCP tools `transfer_plugin-search`, `transfer_plugin-info`, `transfer_plugin-featured` and `transfer_plugin-official`.
 
 ```bash
 # List plugins with live ratings from Cloud Function
@@ -3671,14 +3845,14 @@ npx ruflo@latest plugins list --type integration
 # Rate a plugin
 npx ruflo@latest plugins rate --name @claude-flow/embeddings --rating 5
 
-# Search for MCP tool plugins
-npx ruflo@latest transfer plugin-search --type "mcp-tool" --verified
+# Search for verified MCP tool plugins
+npx ruflo@latest plugins search --query "code" --type "mcp-tool" --verified
 
 # Get plugin info
-npx ruflo@latest transfer plugin-info --name "semantic-code-search"
+npx ruflo@latest plugins info --name "@claude-flow/embeddings"
 
 # List official plugins
-npx ruflo@latest transfer plugin-official
+npx ruflo@latest plugins list --official
 ```
 
 #### Live IPFS Plugin Registry
@@ -3709,13 +3883,12 @@ Patterns and models are distributed via IPFS for decentralization and integrity.
 | **Multi-Gateway** | Automatic failover (Pinata, ipfs.io, dweb.link) |
 | **PII Detection** | Automatic scanning before publish |
 
-```bash
-# Resolve IPNS name to CID
-npx ruflo@latest transfer ipfs-resolve --name "/ipns/patterns.ruflo.io"
+IPNS resolution and PII detection are MCP tools, not shell commands (there is no `ruflo transfer` command). Call them from Claude Code:
 
-# Detect PII before publishing
-npx ruflo@latest transfer detect-pii --content "$(cat ./patterns.json)"
-```
+| MCP tool | What it does |
+|----------|--------------|
+| `transfer_ipfs-resolve` | Resolve an IPNS name (e.g. `/ipns/patterns.ruflo.io`) to a CID |
+| `transfer_detect-pii` | Scan content for PII before publishing |
 
 ### Model & Learning Pattern Import/Export
 
@@ -3779,7 +3952,7 @@ Import pre-defined rule-based patterns for common tasks. 40 patterns across 8 ca
 curl -s "https://gateway.pinata.cloud/ipfs/QmNr1yYMKi7YBaL8JSztQyuB5ZUaTdRMLxJC1pBpGbjsTc" | jq '.models[].name'
 
 # Import all models
-npx ruflo@latest transfer import --cid QmNr1yYMKi7YBaL8JSztQyuB5ZUaTdRMLxJC1pBpGbjsTc
+npx ruflo@latest neural import --cid QmNr1yYMKi7YBaL8JSztQyuB5ZUaTdRMLxJC1pBpGbjsTc
 
 # Import specific category
 npx ruflo@latest neural import --model security-review-patterns --source ipfs
@@ -4145,7 +4318,7 @@ Skills are **reusable workflows** that combine agents, hooks, and patterns into 
 |-------|--------------|-------------|
 | `pair-programming` | Driver/navigator modes, TDD, real-time verification | Collaborative coding |
 | `verification-quality` | Truth scoring, automatic rollback (0.95 threshold) | Quality assurance |
-| `stream-chain` | JSON pipeline chaining for multi-agent workflows | Data transformation |
+| `stream-chain` | JSON pipeline chaining for multi-agent workflows (legacy, opt-in via `ruflo init skills --legacy`; its CLI examples do not run in v3) | Data transformation |
 | `skill-builder` | Create new skills with YAML frontmatter | Extending the system |
 | `hooks-automation` | Pre/post hooks, Git integration, memory coordination | Workflow automation |
 | `sparc-methodology` | Specification, Pseudocode, Architecture, Refinement, Completion | Structured development |
@@ -4178,16 +4351,16 @@ Skills are **reusable workflows** that combine agents, hooks, and patterns into 
 
 ### Running Skills
 
+Skills run inside Claude Code as slash commands. There is no `ruflo skill` shell command.
+
 ```bash
 # In Claude Code - just use the slash command
 /github-code-review
 /pair-programming --mode tdd
 /v3-security-overhaul
 
-# Via CLI
-npx ruflo@latest skill run github-code-review
-npx ruflo@latest skill list
-npx ruflo@latest skill info sparc-methodology
+# From the shell: install skill sets into .claude/skills/
+npx ruflo@latest init skills --help
 ```
 
 ### Creating Custom Skills
@@ -4245,9 +4418,9 @@ The Claims system manages **who is working on what** — whether human or agent.
 | Command | What It Does | Example |
 |---------|--------------|---------|
 | `issues list` | See all issues and their status | `npx ruflo@latest issues list` |
-| `issues claim` | Claim an issue for yourself/agent | `npx ruflo@latest issues claim #123 --as coder-1` |
-| `issues release` | Release your claim | `npx ruflo@latest issues release #123` |
-| `issues handoff` | Hand off to another worker | `npx ruflo@latest issues handoff #123 --to reviewer` |
+| `issues claim` | Claim an issue for yourself/agent | `npx ruflo@latest issues claim #123 --agent coder:coder-1` |
+| `issues release` | Release your claim | `npx ruflo@latest issues release #123 --agent coder:coder-1` |
+| `issues handoff` | Hand off to another worker | `npx ruflo@latest issues handoff #123 --to agent:reviewer:reviewer-1` |
 | `issues status` | Update progress on claimed work | `npx ruflo@latest issues status #123 --progress 75` |
 | `issues stealable` | List abandoned/stuck issues | `npx ruflo@latest issues stealable` |
 | `issues steal` | Take over stealable issue | `npx ruflo@latest issues steal #123` |
@@ -4281,12 +4454,10 @@ When you need to pass work to someone else:
 ```bash
 # 1. Request handoff with context
 npx ruflo@latest issues handoff #123 \
-  --to security-architect \
-  --reason "Needs security review" \
-  --progress 80
+  --to agent:security-architect:security-architect-1 \
+  --reason "Needs security review"
 
-# 2. Target accepts handoff
-npx ruflo@latest issues accept #123 --as security-architect
+# 2. Target accepts the handoff through the claims_accept-handoff MCP tool
 
 # 3. Work continues with full context
 ```
@@ -4368,7 +4539,7 @@ The Route system uses **Q-Learning** to automatically assign tasks to the best a
 | Command | What It Does | Example |
 |---------|--------------|---------|
 | `route task` | Get agent recommendation | `npx ruflo@latest route task "implement OAuth2"` |
-| `route explain` | Understand routing decision | `npx ruflo@latest route explain "task"` |
+| `hooks explain` | Understand routing decision | `npx ruflo@latest hooks explain -t "task"` |
 | `route coverage` | Route based on test coverage | `npx ruflo@latest route coverage` |
 
 ### Example: Route a Task
@@ -4418,6 +4589,48 @@ npx ruflo@latest hooks route "implement caching layer" --include-explanation
 # Record outcome for learning
 npx ruflo@latest hooks post-task --task-id "task-123" --success true --agent coder
 ```
+
+### Opt-in: `@ruvector/typesafe` Task Router
+
+`hooks_route` can ask [`@ruvector/typesafe`](https://github.com/ruvnet/RuVector/blob/main/npm/packages/typesafe/README.md)
+— local typed decisions over sentence embeddings — to pick the agent, instead of
+relying only on keyword matching (which, for example, routes "sync and review
+latest issues" to `tester` because "la**test**" contains "test"). It is off by
+default, an optional peer dependency, and removable: with the flag unset the
+package is never imported and `hooks_route` output is unchanged.
+
+```bash
+npm install @ruvector/typesafe          # optional peer of @claude-flow/cli
+export CLAUDE_FLOW_ROUTER_TYPESAFE=1
+npx ruflo@latest doctor --component typesafe
+```
+
+The choice options are built from the router's own pattern table (each primary
+agent plus its keywords), with `not_for` hints separating `tester` / `reviewer` /
+`researcher`. typesafe's answer replaces the built-in pick only if every gate holds;
+otherwise the built-in route is kept and `typesafe.reason` names the failed gate:
+
+| Gate | Env var | Default |
+|------|---------|---------|
+| abstain mass at most | `CLAUDE_FLOW_ROUTER_TYPESAFE_MAX_ABSTAIN` | `0.30` |
+| lift (top-1 probability × option count; 1.0 = chance) at least | `CLAUDE_FLOW_ROUTER_TYPESAFE_MIN_LIFT` | `1.2` |
+| top-1 minus runner-up probability at least | `CLAUDE_FLOW_ROUTER_TYPESAFE_MIN_MARGIN` | `0.005` |
+
+When typesafe wins, the result carries `routedBy: "typesafe"`, the answer's
+`confidence`, `abstain` and `calibrated` flag, `primaryAgent.confidenceCalibrated`,
+and the built-in pick under `fallbackRoute`. When it does not, `routedBy` is the
+built-in method and `typesafe.used` is `false`.
+
+Limitations:
+- The default `hash` embedder is a bag-of-words test double. Its answers are
+  always `calibrated: false`, confidences are near chance (~0.1 with ten agents),
+  and that confidence is never copied into `estimatedMetrics.successProbability`.
+- For calibrated answers use the ONNX embedder: fetch models with the package's
+  `scripts/fetch-models.mjs`, then set `CLAUDE_FLOW_ROUTER_TYPESAFE_MODEL_DIR`
+  and `CLAUDE_FLOW_ROUTER_TYPESAFE_MANIFEST`.
+- `@ruvector/typesafe@0.1.0` ships a native binary for linux-x64-gnu only; other
+  platforms use its WASM fallback. Any load or decide error falls back to the
+  built-in router silently (set `CLAUDE_FLOW_LOG_LEVEL=debug` to see why).
 
 ### How Q-Learning Improves Over Time
 
@@ -5754,32 +5967,22 @@ Flow Nexus is a **cloud platform** for deploying and scaling Ruflo beyond your l
 | `/flow-nexus-swarm` | Deploy swarms to cloud with event-driven workflows |
 | `/flow-nexus-neural` | Train neural networks on distributed infrastructure |
 
+Flow Nexus is reached through these Claude Code skills and the separate `flow-nexus` MCP server. There is no `ruflo nexus` shell command. The skills are not installed by default: install them with `npx ruflo@latest init skills --all`, or pick "Flow Nexus" in `npx ruflo@latest init wizard`.
+
 ### Cloud Swarm Deployment
 
 ```bash
-# Deploy swarm to Flow Nexus cloud
+# In Claude Code: deploy a swarm to Flow Nexus cloud
 /flow-nexus-swarm
-
-# Or via CLI
-npx ruflo@latest nexus swarm deploy \
-  --topology hierarchical \
-  --max-agents 50 \
-  --region us-east-1
 ```
 
 ### E2B Sandboxes
 
-Isolated execution environments for running untrusted code:
+Isolated execution environments for running untrusted code. Create, run and destroy sandboxes from Claude Code through the platform skill and the `flow-nexus` MCP server's sandbox tools:
 
 ```bash
-# Create sandbox
-npx ruflo@latest nexus sandbox create --language python
-
-# Execute code safely
-npx ruflo@latest nexus sandbox exec --code "print('Hello')"
-
-# Cleanup
-npx ruflo@latest nexus sandbox destroy
+# In Claude Code
+/flow-nexus-platform
 ```
 
 ### Event-Driven Workflows
@@ -5803,12 +6006,18 @@ steps:
 
 ```bash
 # 1. Sign up at flow-nexus.io
-# 2. Get API key
-# 3. Configure
-npx ruflo@latest nexus configure --api-key <key>
+# 2. Register and log in
+npx flow-nexus@latest register
+npx flow-nexus@latest login
 
-# 4. Deploy
-npx ruflo@latest nexus swarm deploy
+# 3. Add the Flow Nexus MCP server to Claude Code
+claude mcp add flow-nexus -- npx -y flow-nexus@latest mcp start
+
+# 4. Install the Flow Nexus skills
+npx ruflo@latest init skills --all
+
+# 5. In Claude Code, deploy
+/flow-nexus-swarm
 ```
 
 </details>
@@ -5819,6 +6028,8 @@ npx ruflo@latest nexus swarm deploy
 <summary>🔗 <strong>Stream-Chain</strong> — Multi-Agent Pipelines</summary>
 
 Stream-Chain enables **sequential processing** where the output of one agent becomes the input of the next.
+
+> **Not available as a command in v3.** There is no `ruflo stream-chain` shell command (`npx ruflo stream-chain ...` answers `Unknown command`; see [#642](https://github.com/ruvnet/ruflo/issues/642)). A `/stream-chain` skill exists, but `init` does not install it by default because its own examples call the same missing `stream-chain run` / `stream-chain pipeline` commands. You can still add it with `npx ruflo@latest init skills --legacy` and follow its prompts by hand. The rest of this section describes the pipeline design, not a shipped command.
 
 ### Pipeline Concept
 
@@ -5838,13 +6049,8 @@ Stream-Chain enables **sequential processing** where the output of one agent bec
 ### Creating Pipelines
 
 ```bash
-# Via skill
+# In Claude Code
 /stream-chain
-
-# Define pipeline
-npx ruflo@latest stream-chain create \
-  --name "feature-pipeline" \
-  --stages "researcher,architect,coder,tester,reviewer"
 ```
 
 ### Pipeline Definition (YAML)
@@ -5882,14 +6088,7 @@ stages:
 
 ### Running Pipelines
 
-```bash
-# Run the pipeline
-npx ruflo@latest stream-chain run feature-pipeline \
-  --input '{"requirements": "Add user dashboard with analytics"}'
-
-# Monitor progress
-npx ruflo@latest stream-chain status feature-pipeline
-```
+There is no CLI for creating, running or monitoring pipelines in v3. For sequential multi-agent work today, use a swarm or a workflow (`npx ruflo@latest workflow --help`).
 
 ### Use Cases
 
@@ -6161,7 +6360,43 @@ const consensus = calculateSecurityConsensus(assessments);
 | Block PII in outputs | Post-task validation | `aidefence_has_pii` |
 | Learn from detections | Feedback loop | `aidefence_learn` |
 | Audit security events | Regular review | `security defend --stats` |
-| Update patterns | Pull from store | `transfer store-download --id security-essentials` |
+| Update patterns | Pull from store | `transfer-store download --name security-essentials` |
+
+### Encrypted stores and the appliance key vault (3.85.3+)
+
+Ruflo can encrypt its local stores (memory database, sessions, terminal logs) at rest. It is off until you turn it on:
+
+```bash
+export CLAUDE_FLOW_ENCRYPT_AT_REST=1
+export CLAUDE_FLOW_ENCRYPTION_KEY=$(openssl rand -hex 32)   # keep this safe: lose it, lose the data
+npx ruflo@latest doctor                                     # confirms the gate and key are valid
+```
+
+| Topic | What to know |
+|-------|--------------|
+| Format | New files are written as `RFE2` (AES-256-GCM, separate keys for encryption and key-id derived from your master key, header bound to the data so tampering is detected). Existing `RFE1` files still open; they are rewritten as `RFE2` the next time they are saved. |
+| Rollback | `export CLAUDE_FLOW_ENCRYPT_FORMAT=rfe1` makes Ruflo write the old format. Use it only if an older Ruflo (before 3.85.3) must read the same files. |
+| Wrong key | A key that does not match the file stops with a clear "key id mismatch" error instead of returning garbage. |
+| Rotating a key | The library exposes `rotateBlob(blob, oldKey, newKey)`; it re-encrypts one file without exposing the plaintext on disk. |
+
+**Appliance key vault.** `ruflo appliance build --api-keys <file>` embeds your API keys in the image, encrypted with a passphrase (scrypt, 128 MiB cost, AES-256-GCM). You must supply the passphrase:
+
+```bash
+ruflo appliance build --api-keys keys.json --vault-passphrase "<long passphrase>"
+# or: export RVFA_VAULT_PASSPHRASE="<long passphrase>"
+```
+
+The same passphrase unlocks the vault when the appliance runs. A wrong passphrase, or a tampered image, stops the run with an error. Builds made before 3.85.3 generated a random passphrase and threw it away, so those vaults cannot be opened; rebuild them.
+
+**Post-quantum building blocks (3.85.4+).**
+
+| Feature | What it does | How to use it |
+|---------|--------------|---------------|
+| Hybrid RVFA signatures | Adds an Ed25519 + ML-DSA-65/87 envelope next to the normal signature. Old verifiers ignore it. | `RvfaSigner.signAppliance(path, by, hybridKey)`; verify with `verifyAppliance(path, { hybridPublicKey, policy })`. `policy: 'either'` while publishers roll out, `'both'` once they have. |
+| Hybrid key exchange | X25519 + ML-KEM-768/1024; the session key stays safe unless both are broken. | Federation handshake (3.85.5+, opt-in): pass `handshakeKem: createFederationKem({ required: true })` in the plugin config. `required` refuses peers that skip the exchange. A stripped or swapped ciphertext fails the signature check. |
+| Argon2id passwords | `PasswordHasher` hashes new passwords with Argon2id (64 MiB, 3 passes, ~350 ms). bcrypt hashes still verify; `needsRehash()` flags them. | `new PasswordHasher({ algorithm: 'bcrypt' })` keeps the old behaviour. |
+
+Design notes and the roadmap (hybrid ML-DSA signing, ML-KEM key exchange, Argon2id) are in `v3/docs/adr/ADR-547-cryptographic-hardening-and-pq-migration.md`.
 
 </details>
 
@@ -6317,7 +6552,7 @@ const template = getWorkflow('login-basic');
 // { steps: [{action: 'open'}, {action: 'fill'}, ...], variables: [...] }
 ```
 
-📖 [Full Documentation](./v3/@claude-flow/browser/README.md)
+📖 [Full Documentation](../v3/@claude-flow/browser/README.md)
 
 </details>
 
@@ -6936,7 +7171,6 @@ $env:CLAUDE_FLOW_MODE = "integration"
 
 ```bash
 npx @claude-flow/security@latest audit --platform darwin
-export CLAUDE_FLOW_SECURITY_MODE="strict"
 ```
 
 ### Linux (Bash)
@@ -6958,11 +7192,9 @@ export CLAUDE_FLOW_MEMORY_PATH="./data"
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `CLAUDE_FLOW_MODE` | Operation mode (`development`, `production`, `integration`) | `development` |
-| `CLAUDE_FLOW_ENV` | Environment name for test/dev isolation | - |
 | `CLAUDE_FLOW_DATA_DIR` | Root data directory | `./data` |
 | `CLAUDE_FLOW_MEMORY_PATH` | Directory for persistent memory storage | `./data` |
 | `CLAUDE_FLOW_MEMORY_TYPE` | Memory backend type (`json`, `sqlite`, `agentdb`, `hybrid`) | `hybrid` |
-| `CLAUDE_FLOW_SECURITY_MODE` | Security level (`strict`, `standard`, `permissive`) | `standard` |
 | `CLAUDE_FLOW_LOG_LEVEL` | Logging verbosity (`debug`, `info`, `warn`, `error`) | `info` |
 | `CLAUDE_FLOW_CONFIG` | Path to configuration file | `./claude-flow.config.json` |
 | `NODE_ENV` | Node.js environment (`development`, `production`, `test`) | `development` |
@@ -6983,15 +7215,7 @@ export CLAUDE_FLOW_MEMORY_PATH="./data"
 | `CLAUDE_FLOW_MCP_PORT` | MCP server port | `3000` |
 | `CLAUDE_FLOW_MCP_HOST` | MCP server host | `localhost` |
 | `CLAUDE_FLOW_MCP_TRANSPORT` | Transport type (`stdio`, `http`, `websocket`) | `stdio` |
-
-### Vector Search (HNSW)
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `CLAUDE_FLOW_HNSW_M` | HNSW index M parameter (connectivity, higher = more accurate) | `16` |
-| `CLAUDE_FLOW_HNSW_EF` | HNSW search ef parameter (accuracy, higher = slower) | `200` |
-| `CLAUDE_FLOW_EMBEDDING_DIM` | Vector embedding dimensions | `384` |
-| `SQLJS_WASM_PATH` | Custom path to sql.js WASM binary | - |
+| `CLAUDE_FLOW_MCP_TOOLS` | MCP tools to advertise (categories, name prefixes or exact names; see [Limiting MCP Tools](#limiting-mcp-tools)) | `all` |
 
 ### AI Provider API Keys
 
@@ -7001,7 +7225,7 @@ export CLAUDE_FLOW_MEMORY_PATH="./data"
 | `OPENAI_API_KEY` | OpenAI API key for GPT models | Optional |
 | `GOOGLE_GEMINI_API_KEY` | Google Gemini API key | Optional |
 | `OPENROUTER_API_KEY` | OpenRouter API key (multi-provider) | Optional |
-| `OLLAMA_URL` | Ollama server URL for local models | `http://localhost:11434` |
+| `OLLAMA_BASE_URL` | Ollama endpoint, e.g. `http://localhost:11434` for a local daemon. Select Ollama with `RUFLO_PROVIDER=ollama` | Ollama Cloud (`https://ollama.com`) |
 
 ### IPFS/Decentralized Storage
 
@@ -7072,10 +7296,6 @@ CLAUDE_FLOW_MCP_TRANSPORT=stdio
 # Memory
 CLAUDE_FLOW_MEMORY_TYPE=hybrid
 CLAUDE_FLOW_MEMORY_PATH=./data
-
-# Vector Search
-CLAUDE_FLOW_HNSW_M=16
-CLAUDE_FLOW_HNSW_EF=200
 
 # Optional: IPFS Storage
 # PINATA_API_KEY=...
@@ -7400,9 +7620,6 @@ sudo chown -R $(whoami) ~/.npm
 ```bash
 # Enable garbage collection
 node --expose-gc node_modules/.bin/ruflo
-# Reduce HNSW parameters for lower memory
-export CLAUDE_FLOW_HNSW_M=8
-export CLAUDE_FLOW_HNSW_EF=100
 ```
 
 </details>
@@ -7567,27 +7784,27 @@ cp -r ./data-backup-v2 ./data
 
 | Module | Description | Docs |
 |--------|-------------|------|
-| `@claude-flow/plugins` | Plugin SDK with workers, hooks, providers, security | [README](./v3/@claude-flow/plugins/README.md) |
-| `@claude-flow/hooks` | Event-driven lifecycle hooks + ReasoningBank | [Source](./v3/@claude-flow/hooks/) |
-| `@claude-flow/memory` | AgentDB unification with HNSW indexing | [Source](./v3/@claude-flow/memory/) |
-| `@claude-flow/security` | CVE remediation & security patterns | [Source](./v3/@claude-flow/security/) |
-| `@claude-flow/swarm` | 15-agent coordination engine | [Source](./v3/@claude-flow/swarm/) |
-| `@claude-flow/cli` | CLI modernization | [Source](./v3/@claude-flow/cli/) |
-| `@claude-flow/neural` | SONA learning integration | [Source](./v3/@claude-flow/neural/) |
-| `@claude-flow/testing` | TDD London School framework | [Source](./v3/@claude-flow/testing/) |
-| `@claude-flow/mcp` | MCP server & tools | [Source](./v3/@claude-flow/mcp/) |
-| `@claude-flow/embeddings` | Vector embedding providers | [Source](./v3/@claude-flow/embeddings/) |
-| `@claude-flow/providers` | LLM provider integrations | [Source](./v3/@claude-flow/providers/) |
-| `@claude-flow/integration` | agentic-flow@alpha integration | [Source](./v3/@claude-flow/integration/) |
-| `@claude-flow/performance` | Benchmarking & optimization | [Source](./v3/@claude-flow/performance/) |
-| `@claude-flow/deployment` | Release & CI/CD | [Source](./v3/@claude-flow/deployment/) |
-| `@claude-flow/shared` | Shared utilities, types & V3ProgressService | [Source](./v3/@claude-flow/shared/) |
-| `@claude-flow/browser` | AI-optimized browser automation with agent-browser | [README](./v3/@claude-flow/browser/README.md) |
+| `@claude-flow/plugins` | Plugin SDK with workers, hooks, providers, security | [README](../v3/@claude-flow/plugins/README.md) |
+| `@claude-flow/hooks` | Event-driven lifecycle hooks + ReasoningBank | [Source](../v3/@claude-flow/hooks/) |
+| `@claude-flow/memory` | AgentDB unification with HNSW indexing | [Source](../v3/@claude-flow/memory/) |
+| `@claude-flow/security` | CVE remediation & security patterns | [Source](../v3/@claude-flow/security/) |
+| `@claude-flow/swarm` | 15-agent coordination engine | [Source](../v3/@claude-flow/swarm/) |
+| `@claude-flow/cli` | CLI modernization | [Source](../v3/@claude-flow/cli/) |
+| `@claude-flow/neural` | SONA learning integration | [Source](../v3/@claude-flow/neural/) |
+| `@claude-flow/testing` | TDD London School framework | [Source](../v3/@claude-flow/testing/) |
+| `@claude-flow/mcp` | MCP server & tools | [Source](../v3/@claude-flow/mcp/) |
+| `@claude-flow/embeddings` | Vector embedding providers | [Source](../v3/@claude-flow/embeddings/) |
+| `@claude-flow/providers` | LLM provider integrations | [Source](../v3/@claude-flow/providers/) |
+| `@claude-flow/integration` | agentic-flow@alpha integration | [Source](../v3/@claude-flow/integration/) |
+| `@claude-flow/performance` | Benchmarking & optimization | [Source](../v3/@claude-flow/performance/) |
+| `@claude-flow/deployment` | Release & CI/CD | [Source](../v3/@claude-flow/deployment/) |
+| `@claude-flow/shared` | Shared utilities, types & V3ProgressService | [Source](../v3/@claude-flow/shared/) |
+| `@claude-flow/browser` | AI-optimized browser automation with agent-browser | [README](../v3/@claude-flow/browser/README.md) |
 
 ### Additional Resources
 
 - [V2 Documentation](./v2/README.md)
-- [Architecture Decisions (ADRs)](./v3/implementation/adrs/)
+- [Architecture Decisions (ADRs)](../v3/implementation/adrs/)
 - [API Reference](./v2/docs/technical/)
 - [Examples](./v2/examples/)
 
