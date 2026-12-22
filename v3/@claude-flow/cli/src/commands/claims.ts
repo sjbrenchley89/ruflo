@@ -6,7 +6,8 @@
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync } from 'node:fs';
-import { resolve, dirname } from 'node:path';
+import { resolve, dirname, join } from 'node:path';
+import { homedir } from 'node:os';
 import type { Command, CommandContext, CommandResult } from '../types.js';
 import { output } from '../output.js';
 
@@ -25,7 +26,9 @@ function getClaimsConfigPaths(): string[] {
   return [
     resolve(CLAIMS_CONFIG_PATHS[0]),
     resolve(CLAIMS_CONFIG_PATHS[1]),
-    resolve(process.env.HOME || '~', '.config/claude-flow/claims.json'),
+    // os.homedir(), not $HOME: HOME is normally unset on Windows, and the old
+    // `process.env.HOME || '~'` fallback resolved to a literal <cwd>/~ folder.
+    join(homedir(), '.config', 'claude-flow', 'claims.json'),
   ];
 }
 
@@ -76,17 +79,50 @@ const listCommand: Command = {
     { command: 'claude-flow claims list', description: 'List all claims' },
     { command: 'claude-flow claims list -u user123', description: 'List user claims' },
   ],
-  action: async (_ctx: CommandContext): Promise<CommandResult> => {
+  action: async (ctx: CommandContext): Promise<CommandResult> => {
     try {
       const { config, path: configPath } = loadClaimsConfig();
+      const userFilter = ctx.flags.user as string | undefined;
+      const roleFilter = ctx.flags.role as string | undefined;
+      const resourceFilter = ctx.flags.resource as string | undefined;
+
+      // A claim covers a resource when its resource part ("memory" in
+      // "memory:read") is that resource or a wildcard.
+      const coversResource = (claim: string): boolean => {
+        if (!resourceFilter) return true;
+        const resource = claim.split(':')[0];
+        return resource === resourceFilter || resource === '*';
+      };
+
+      let users = Object.entries(config.users || {});
+      if (userFilter) users = users.filter(([name]) => name === userFilter);
+      if (roleFilter) users = users.filter(([, info]) => info.role === roleFilter);
+      if (resourceFilter) {
+        users = users.map(([name, info]) => [
+          name,
+          info.claims ? { ...info, claims: info.claims.filter(coversResource) } : info,
+        ]);
+      }
+
+      let roleEntries = Object.entries(config.roles || {});
+      if (roleFilter) roleEntries = roleEntries.filter(([name]) => name === roleFilter);
+      if (userFilter) {
+        const userRole = config.users?.[userFilter]?.role;
+        roleEntries = roleEntries.filter(([name]) => name === userRole);
+      }
+      if (resourceFilter) {
+        roleEntries = roleEntries
+          .map(([name, claims]): [string, string[]] => [name, claims.filter(coversResource)])
+          .filter(([, claims]) => claims.length > 0);
+      }
+
+      const defaults = (config.defaultClaims || []).filter(coversResource);
 
       output.writeln();
       output.writeln(output.bold('Claims Configuration'));
       output.writeln(output.dim('─'.repeat(50)));
 
       // Roles table
-      const roles = config.roles || {};
-      const roleEntries = Object.entries(roles);
       if (roleEntries.length > 0) {
         output.writeln();
         output.writeln(output.bold('Roles'));
@@ -107,8 +143,7 @@ const listCommand: Command = {
       }
 
       // Users table
-      const users = config.users || {};
-      const userEntries = Object.entries(users);
+      const userEntries = users;
       if (userEntries.length > 0) {
         output.writeln();
         output.writeln(output.bold('Users'));
@@ -128,8 +163,7 @@ const listCommand: Command = {
         });
       }
 
-      // Default claims
-      const defaults = config.defaultClaims || [];
+      // Default claims (they apply to every user, so --user and --role keep them)
       if (defaults.length > 0) {
         output.writeln();
         output.writeln(output.bold('Default Claims'));
@@ -139,7 +173,14 @@ const listCommand: Command = {
       output.writeln();
       output.writeln(output.dim(`Config: ${configPath}`));
 
-      return { success: true };
+      return {
+        success: true,
+        data: {
+          roles: Object.fromEntries(roleEntries),
+          users: Object.fromEntries(users),
+          defaultClaims: defaults,
+        },
+      };
     } catch (error) {
       output.printError(`Failed to list claims: ${(error as Error).message}`);
       return { success: false, exitCode: 1 };
@@ -178,7 +219,6 @@ const checkCommand: Command = {
     spinner.start();
 
     const fs = await import('fs');
-    const path = await import('path');
 
     // Real claims evaluation from config file
     let isGranted = false;
@@ -187,11 +227,7 @@ const checkCommand: Command = {
 
     try {
       // Check for claims config file
-      const claimsConfigPaths = [
-        path.resolve('.claude-flow/claims.json'),
-        path.resolve('claude-flow.claims.json'),
-        path.resolve(process.env.HOME || '~', '.config/claude-flow/claims.json'),
-      ];
+      const claimsConfigPaths = getClaimsConfigPaths();
 
       let claimsConfig: {
         roles?: Record<string, string[]>;
