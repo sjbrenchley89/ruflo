@@ -437,13 +437,19 @@ const installCommand: Command = {
         const sourceExists = fs.existsSync(resolvedSource);
 
         if (sourceExists) {
+          // Same pre-install scan as an explicit local path (ADR-509 §2.2).
+          const blocked = scanLocalPluginBeforeInstall(resolvedSource, acceptRiskFrom(ctx.flags));
+          if (blocked) {
+            spinner.fail(`Refusing to install ${blocked}`);
+            return { success: false, exitCode: 1 };
+          }
           // Install from local resolved path
           spinner.setText(`Installing ${name} from local path...`);
           result = await manager.installFromLocal(resolvedSource, { verify, trust });
         } else {
           // Fall back to npm install
           spinner.setText(`Installing ${name} from npm...`);
-          result = await manager.installFromNpm(name, version !== 'latest' ? version : undefined);
+          result = await manager.installFromNpm(name, version !== 'latest' ? version : undefined, { verify, trust });
         }
       } else {
         // First, try to find in IPFS registry for metadata
