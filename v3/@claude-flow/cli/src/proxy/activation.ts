@@ -154,21 +154,23 @@ export async function installAndActivateProxy(version: string, log?: (line: stri
   const manifest = proxyInstallManifestPath();
   const binaryBackup = `${binary}.rollback`;
   const manifestBackup = `${manifest}.rollback`;
-  let release: (() => void) | null = null;
+  // Outside the try: without the lease, the binary and .rollback files belong to another installer.
+  const release = await acquireProxyInstallLease(wait);
   let prior: EffectiveProxy | null = null;
+  let backedUp = false;
   try {
-    release = await acquireProxyInstallLease(wait);
     prior = await stopEffective(wait);
     fs.rmSync(binaryBackup, { force: true });
     fs.rmSync(manifestBackup, { force: true });
     if (fs.existsSync(binary)) fs.copyFileSync(binary, binaryBackup);
     if (fs.existsSync(manifest)) fs.copyFileSync(manifest, manifestBackup);
+    backedUp = true;
     const installed = await installProxy({ version, log });
     const effective = await launchAndVerify(installed.binaryPath, installed.version, wait);
     return { ...installed, pid: effective.pid };
   } catch (error) {
     const failure = error instanceof Error ? error.message : String(error);
-    if (fs.existsSync(binaryBackup)) {
+    if (backedUp && fs.existsSync(binaryBackup)) {
       try {
         await stopEffective(wait);
         fs.rmSync(binary, { force: true });
@@ -185,6 +187,6 @@ export async function installAndActivateProxy(version: string, log?: (line: stri
   } finally {
     fs.rmSync(binaryBackup, { force: true });
     fs.rmSync(manifestBackup, { force: true });
-    release?.();
+    release();
   }
 }

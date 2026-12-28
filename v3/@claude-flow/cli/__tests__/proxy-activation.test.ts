@@ -45,4 +45,25 @@ describe('effective Meta-Proxy activation', () => {
     expect(fs.existsSync(path.join(stateDir, 'meta-proxy-install.lock'))).toBe(true);
     releaseSecond();
   });
+
+  it('leaves the lease holder\'s files alone when the lease is not acquired', async () => {
+    const { acquireProxyInstallLease, installAndActivateProxy } = await import('../src/proxy/activation.js');
+    const { proxyBinaryPath } = await import('../src/proxy/paths.js');
+    const binary = proxyBinaryPath();
+    fs.mkdirSync(path.dirname(binary), { recursive: true });
+    fs.writeFileSync(binary, 'new');
+    fs.writeFileSync(`${binary}.rollback`, 'old');
+    const release = await acquireProxyInstallLease();
+    vi.useFakeTimers();
+    try {
+      const outcome = expect(installAndActivateProxy('1.0.0')).rejects.toThrow(/install lease\.$/);
+      await vi.runAllTimersAsync();
+      await outcome;
+    } finally {
+      vi.useRealTimers();
+      release();
+    }
+    expect(fs.readFileSync(binary, 'utf8')).toBe('new');
+    expect(fs.readFileSync(`${binary}.rollback`, 'utf8')).toBe('old');
+  }, 20_000);
 });
