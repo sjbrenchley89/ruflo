@@ -170,14 +170,18 @@ export async function installAndActivateProxy(version: string, log?: (line: stri
     return { ...installed, pid: effective.pid };
   } catch (error) {
     const failure = error instanceof Error ? error.message : String(error);
-    if (backedUp && fs.existsSync(binaryBackup)) {
+    const restoreBinary = backedUp && fs.existsSync(binaryBackup);
+    // An external owner (e.g. ~/.cargo/bin) has no managed backup but still needs restarting.
+    if (restoreBinary || prior) {
       try {
         await stopEffective(wait);
-        fs.rmSync(binary, { force: true });
-        fs.renameSync(binaryBackup, binary);
-        fs.rmSync(manifest, { force: true });
-        if (fs.existsSync(manifestBackup)) fs.renameSync(manifestBackup, manifest);
-        if (prior) await launchAndVerify(prior.executable === binary ? binary : prior.executable, prior.version, wait);
+        if (restoreBinary) {
+          fs.rmSync(binary, { force: true });
+          fs.renameSync(binaryBackup, binary);
+          fs.rmSync(manifest, { force: true });
+          if (fs.existsSync(manifestBackup)) fs.renameSync(manifestBackup, manifest);
+        }
+        if (prior) await launchAndVerify(prior.executable, prior.version, wait);
       } catch (rollbackError) {
         throw new Error(`${failure} Rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`);
       }

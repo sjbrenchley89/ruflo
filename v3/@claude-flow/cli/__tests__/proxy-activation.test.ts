@@ -66,4 +66,24 @@ describe('effective Meta-Proxy activation', () => {
     expect(fs.readFileSync(binary, 'utf8')).toBe('new');
     expect(fs.readFileSync(`${binary}.rollback`, 'utf8')).toBe('old');
   }, 20_000);
+
+  it('restarts an external proxy it stopped when the install fails', async () => {
+    const external = path.join(os.homedir(), '.cargo', 'bin', process.platform === 'win32' ? 'meta-proxy.exe' : 'meta-proxy');
+    let running: number | null = 41;
+    const launched: string[] = [];
+    vi.doMock('node:child_process', () => ({
+      spawn: (binary: string) => { launched.push(binary); running = 42; return { pid: 42, unref() {} }; },
+      spawnSync: () => ({ status: 0, stdout: external }),
+    }));
+    vi.doMock('../src/proxy/install.js', () => ({ installProxy: async () => { throw new Error('download failed'); } }));
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      if (running === null) throw new Error('nothing listening');
+      return new Response(JSON.stringify({ version: '0.9.0', pid: running }));
+    });
+    vi.spyOn(process, 'kill').mockImplementation(() => { running = null; return true; });
+    const { installAndActivateProxy } = await import('../src/proxy/activation.js');
+
+    await expect(installAndActivateProxy('1.0.0')).rejects.toThrow(/download failed.*restored and verified/);
+    expect(launched).toEqual([external]);
+  });
 });
