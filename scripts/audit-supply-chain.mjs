@@ -32,7 +32,7 @@
  */
 
 import { readFileSync, existsSync } from 'node:fs';
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -125,7 +125,10 @@ function runCveAudit(packageDir, accepted) {
 
   let audit;
   try {
-    const out = execSync('npm audit --json --audit-level=high', {
+    // --no-workspaces: audit this package's own lockfile, the one CI installs
+    // with --no-workspaces. Without it, a package under v3/ is audited against
+    // v3/package-lock.json instead.
+    const out = execFileSync('npm', ['audit', '--json', '--audit-level=high', '--no-workspaces'], {
       cwd: join(REPO_ROOT, packageDir),
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 60_000,
@@ -301,7 +304,9 @@ function runPublisherTrustAudit(allowlist) {
   const critical = allowlist.publisherTrust?.criticalUpstreamPackages ?? [];
   for (const name of critical) {
     try {
-      const out = execSync(`npm view "${name}" maintainers --json`, {
+      // Use execFileSync + array args to prevent shell injection through
+      // package names sourced from the allowlist JSON (CWE-78 mitigation).
+      const out = execFileSync('npm', ['view', name, 'maintainers', '--json'], {
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 10_000,
       });
