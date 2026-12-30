@@ -5,6 +5,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { createHash } from 'crypto';
 import type {
   MCPTool,
   JSONSchema,
@@ -23,6 +24,77 @@ interface ToolMetadata {
   lastCalled?: Date;
   avgExecutionTime: number;
   errorCount: number;
+  definitionHash: string;
+  /** Hash of the first definition registered under this name; survives overrides. */
+  pinnedHash: string;
+  driftDetected: boolean;
+  driftFields?: string[];
+}
+
+// Fields that make up a tool's "definition" for rug-pull / tool-poisoning
+// detection (OWASP MCP03:2025 Tool Poisoning / CSA tool-definition hash
+// pinning): everything a caller would have reviewed before trusting the
+// tool, excluding the opaque `handler` function and purely operational
+// metadata (registeredAt/callCount/etc). `MCPTool` in this package has no
+// outputSchema/annotations fields (unlike MCPResource) so only the fields
+// actually present are hashed.
+const DEFINITION_FIELDS = [
+  'name',
+  'description',
+  'inputSchema',
+  'category',
+  'tags',
+  'version',
+  'deprecated',
+  'cacheable',
+  'cacheTTL',
+  'timeout',
+] as const satisfies ReadonlyArray<keyof MCPTool>;
+
+/**
+ * Deterministic, key-order-independent JSON serialization so that two
+ * logically-identical definitions (e.g. an inputSchema object rebuilt with
+ * keys in a different order) never hash differently and trigger a false
+ * drift positive.
+ */
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value === undefined ? null : value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => stableStringify(v)).join(',')}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const body = keys
+    .map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`)
+    .join(',');
+  return `{${body}}`;
+}
+
+function toolDefinitionSnapshot(tool: MCPTool): Record<string, unknown> {
+  const snapshot: Record<string, unknown> = {};
+  for (const field of DEFINITION_FIELDS) {
+    const value = tool[field];
+    snapshot[field] = field === 'tags' && Array.isArray(value) ? [...value].sort() : value ?? null;
+  }
+  return snapshot;
+}
+
+function computeToolDefinitionHash(tool: MCPTool): string {
+  return createHash('sha256').update(stableStringify(toolDefinitionSnapshot(tool))).digest('hex');
+}
+
+function diffToolDefinitions(before: MCPTool, after: MCPTool): string[] {
+  const beforeSnapshot = toolDefinitionSnapshot(before);
+  const afterSnapshot = toolDefinitionSnapshot(after);
+  const changed: string[] = [];
+  for (const field of DEFINITION_FIELDS) {
+    if (stableStringify(beforeSnapshot[field]) !== stableStringify(afterSnapshot[field])) {
+      changed.push(field);
+    }
+  }
+  return changed;
 }
 
 interface ToolSearchOptions {
@@ -32,11 +104,25 @@ interface ToolSearchOptions {
   cacheable?: boolean;
 }
 
+export interface ToolAuthorizationDecision {
+  allowed: boolean;
+  reason?: string;
+  receiptId?: string;
+}
+
+export type ToolAuthorizer = (
+  name: string,
+  input: Record<string, unknown>,
+  context: ToolContext,
+  tool: MCPTool,
+) => ToolAuthorizationDecision | Promise<ToolAuthorizationDecision>;
+
 export class ToolRegistry extends EventEmitter {
   private readonly tools: Map<string, ToolMetadata> = new Map();
   private readonly categoryIndex: Map<string, Set<string>> = new Map();
   private readonly tagIndex: Map<string, Set<string>> = new Map();
   private defaultContext?: ToolContext;
+  private authorizer?: ToolAuthorizer;
 
   private totalRegistrations = 0;
   private totalLookups = 0;
@@ -65,12 +151,50 @@ export class ToolRegistry extends EventEmitter {
       }
     }
 
+    const previous = this.tools.get(tool.name);
+    if (previous) this.removeFromIndexes(previous.tool);
+
+    const definitionHash = computeToolDefinitionHash(tool);
+    // Drift is judged against the first-registered (pinned) definition, so a
+    // second identical override (A -> B -> B) cannot clear the flag.
+    const pinnedHash = previous?.pinnedHash ?? definitionHash;
+    const driftDetected = definitionHash !== pinnedHash;
+    let driftFields: string[] | undefined = driftDetected ? previous?.driftFields : undefined;
+
+    // A previously-registered tool whose definition changed under the same
+    // name is exactly the "MCP rug pull" / Tool Poisoning shape (OWASP
+    // MCP03:2025, CSA tool-definition hash-pinning guidance): a caller that
+    // already reviewed/approved the old definition would silently inherit
+    // the new one. Detect and surface it; do not block the re-registration
+    // by default (a legitimate server update/restart must not start
+    // failing closed without an explicit opt-in — see tool:drift-detected).
+    if (previous && previous.definitionHash !== definitionHash) {
+      const changedFields = diffToolDefinitions(previous.tool, tool);
+      if (driftDetected) driftFields = changedFields;
+      this.logger.warn('Tool definition drift detected on re-registration', {
+        name: tool.name,
+        previousHash: previous.definitionHash,
+        newHash: definitionHash,
+        changedFields,
+      });
+      this.emit('tool:drift-detected', {
+        name: tool.name,
+        previousHash: previous.definitionHash,
+        newHash: definitionHash,
+        changedFields,
+      });
+    }
+
     const metadata: ToolMetadata = {
       tool,
       registeredAt: new Date(),
       callCount: 0,
       avgExecutionTime: 0,
       errorCount: 0,
+      definitionHash,
+      pinnedHash,
+      driftDetected,
+      driftFields,
     };
 
     this.tools.set(tool.name, metadata);
@@ -136,29 +260,32 @@ export class ToolRegistry extends EventEmitter {
       return false;
     }
 
-    if (metadata.tool.category) {
-      const categoryTools = this.categoryIndex.get(metadata.tool.category);
-      categoryTools?.delete(name);
-      if (categoryTools?.size === 0) {
-        this.categoryIndex.delete(metadata.tool.category);
-      }
-    }
-
-    if (metadata.tool.tags) {
-      for (const tag of metadata.tool.tags) {
-        const tagTools = this.tagIndex.get(tag);
-        tagTools?.delete(name);
-        if (tagTools?.size === 0) {
-          this.tagIndex.delete(tag);
-        }
-      }
-    }
-
+    this.removeFromIndexes(metadata.tool);
     this.tools.delete(name);
     this.logger.debug('Tool unregistered', { name });
     this.emit('tool:unregistered', name);
 
     return true;
+  }
+
+  private removeFromIndexes(tool: MCPTool): void {
+    if (tool.category) {
+      const categoryTools = this.categoryIndex.get(tool.category);
+      categoryTools?.delete(tool.name);
+      if (categoryTools?.size === 0) {
+        this.categoryIndex.delete(tool.category);
+      }
+    }
+
+    if (tool.tags) {
+      for (const tag of tool.tags) {
+        const tagTools = this.tagIndex.get(tag);
+        tagTools?.delete(tool.name);
+        if (tagTools?.size === 0) {
+          this.tagIndex.delete(tag);
+        }
+      }
+    }
   }
 
   getTool(name: string): MCPTool | undefined {
@@ -303,6 +430,52 @@ export class ToolRegistry extends EventEmitter {
       ...this.defaultContext,
       ...context,
     };
+
+    if (this.authorizer) {
+      try {
+        const authorization = await this.authorizer(name, input, execContext, metadata.tool);
+        if (!authorization.allowed) {
+          const reason = authorization.reason || 'Denied by policy';
+          this.logger.warn('Tool authorization denied', {
+            name,
+            sessionId: execContext.sessionId,
+            receiptId: authorization.receiptId,
+            reason,
+          });
+          this.emit('tool:denied', {
+            name,
+            input,
+            sessionId: execContext.sessionId,
+            receiptId: authorization.receiptId,
+            reason,
+          });
+          return {
+            content: [{
+              type: 'text',
+              text: `Authorization denied: ${reason}`,
+            }],
+            isError: true,
+          };
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        this.logger.error('Tool authorization failed closed', { name, error });
+        this.emit('tool:denied', {
+          name,
+          input,
+          sessionId: execContext.sessionId,
+          reason,
+        });
+        return {
+          content: [{
+            type: 'text',
+            text: `Authorization unavailable: ${reason}`,
+          }],
+          isError: true,
+        };
+      }
+    }
+
     this.totalExecutions++;
     metadata.callCount++;
     metadata.lastCalled = new Date();
@@ -312,23 +485,30 @@ export class ToolRegistry extends EventEmitter {
 
       const result = await metadata.tool.handler(input, execContext);
 
+      // CLI handlers return validation/runtime failures in-band. Preserve their
+      // payload while exposing the failure in the MCP envelope and metrics.
+      // A recorded task outcome with success:false alone is still valid data.
+      const isError = result !== null && typeof result === 'object'
+        && typeof (result as { error?: unknown }).error === 'string'
+        && (result as { error: string }).error.trim().length > 0;
+      if (isError) metadata.errorCount++;
       const duration = performance.now() - startTime;
       this.updateAverageExecutionTime(metadata, duration);
 
       this.logger.debug('Tool executed', {
         name,
         duration: `${duration.toFixed(2)}ms`,
-        success: true,
+        success: !isError,
       });
 
-      this.emit('tool:completed', { name, duration, success: true });
+      this.emit('tool:completed', { name, duration, success: !isError });
 
       return {
         content: [{
           type: 'text',
           text: typeof result === 'string' ? result : JSON.stringify(result, null, 2),
         }],
-        isError: false,
+        isError,
       };
     } catch (error) {
       const duration = performance.now() - startTime;
@@ -351,8 +531,29 @@ export class ToolRegistry extends EventEmitter {
     this.defaultContext = context;
   }
 
+  setAuthorizer(authorizer?: ToolAuthorizer): void {
+    this.authorizer = authorizer;
+  }
+
   getMetadata(name: string): ToolMetadata | undefined {
     return this.tools.get(name);
+  }
+
+  /** True if `name`'s current definition differs from what was first registered under that name. */
+  hasDrifted(name: string): boolean {
+    return this.tools.get(name)?.driftDetected === true;
+  }
+
+  /** Which definition fields changed on the most recent re-registration, if any drifted. */
+  getDriftFields(name: string): string[] | undefined {
+    return this.tools.get(name)?.driftFields;
+  }
+
+  /** Names of every currently-registered tool whose definition has drifted since first registration. */
+  listDrifted(): string[] {
+    return Array.from(this.tools.entries())
+      .filter(([, metadata]) => metadata.driftDetected)
+      .map(([name]) => name);
   }
 
   getStats(): {
@@ -412,10 +613,6 @@ export class ToolRegistry extends EventEmitter {
 
   private validateSchema(schema: JSONSchema, path = ''): string[] {
     const errors: string[] = [];
-
-    if (!schema.type) {
-      errors.push(`${path || 'schema'}: type is required`);
-    }
 
     if (schema.type === 'object' && schema.properties) {
       for (const [key, propSchema] of Object.entries(schema.properties)) {
