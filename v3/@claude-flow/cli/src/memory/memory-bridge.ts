@@ -2663,7 +2663,7 @@ export async function bridgeStorePattern(options: {
   confidence: number;
   metadata?: Record<string, unknown>;
   dbPath?: string;
-}): Promise<{ success: boolean; patternId: string; controller: string; hasEmbedding?: boolean; embeddingError?: string; error?: string } | null> {
+}): Promise<{ success: boolean; patternId: string; controller: string; hasEmbedding?: boolean; embeddingError?: string; persisted?: boolean; error?: string } | null> {
   if (!operationContext.getStore()?.active) return withBridgeOperation(() => bridgeStorePattern(options));
   const registry = await getRegistry(options.dbPath);
   if (!registry) return null;
@@ -2725,7 +2725,21 @@ export async function bridgeStorePattern(options: {
         metadata: options.metadata,
       });
       // Saves are debounced; a short-lived CLI process can exit first.
-      if (typeof reasoningBank.flushToDisk === 'function') reasoningBank.flushToDisk();
+      // #5538: flushToDisk() returns false when the write fails (#4880). The
+      // pattern stays in memory and the bank stays dirty for a later save, but
+      // this call must not report it as stored.
+      const flushed = typeof reasoningBank.flushToDisk === 'function' ? reasoningBank.flushToDisk() : undefined;
+      if (flushed === false) {
+        const state = typeof reasoningBank.getFlushState === 'function' ? reasoningBank.getFlushState() : null;
+        return {
+          success: false,
+          patternId,
+          controller: 'reasoningBank',
+          hasEmbedding: embedding.length > 0,
+          persisted: false,
+          error: `pattern kept in memory but not saved to disk${state?.lastFlushError ? `: ${state.lastFlushError}` : ''}`,
+        };
+      }
       return {
         success: true,
         patternId,
@@ -2759,16 +2773,21 @@ export async function bridgeStorePattern(options: {
       };
     }
 
-    // Add to HNSW index for fast semantic search (bridgeStoreEntry stores SQL only)
-    if (result.rawEmbedding) {
+    // Mirror into the sibling AgentDB store only when bridgeStoreEntry wrote
+    // to the default CLI memory.db; explicit non-default paths must neither
+    // write into the default store nor replay the primary write (#5536).
+    if (result.rawEmbedding && options.dbPath) {
       try {
-        const { addToHNSWIndex } = await import('./memory-initializer.js');
-        await addToHNSWIndex(result.id, result.rawEmbedding, {
-          id: result.id,
-          key: patternId,
-          namespace: 'pattern',
-          content: patternValue,
-        });
+        const { addToHNSWIndex, isDefaultMemoryDbPath } = await import('./memory-initializer.js');
+        if (isDefaultMemoryDbPath(options.dbPath)) {
+          const mirrorDbPath = siblingAgentDbPath(options.dbPath) ?? undefined;
+          await addToHNSWIndex(result.id, result.rawEmbedding, {
+            id: result.id,
+            key: patternId,
+            namespace: 'pattern',
+            content: patternValue,
+          }, { tags: [options.type, 'reasoning-pattern'], expiresAt: result.expiresAt ?? null }, mirrorDbPath);
+        }
       } catch { /* HNSW is best-effort */ }
     }
 
