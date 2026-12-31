@@ -24,7 +24,7 @@ import { DEFAULT_SEARCH_THRESHOLD } from './search-defaults.js';
 import { encodeEmbeddingQ8, MAX_LIST_EMBEDDINGS } from './embedding-q8.js';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { validateFeedbackPatterns } from './feedback-patterns.js';
@@ -1478,6 +1478,58 @@ export function resolveBridgeSearchWindow(env: NodeJS.ProcessEnv = process.env):
   return Math.min(100000, Math.max(100, n));
 }
 
+/**
+ * Parsed row embeddings kept between searches in a long-lived process (the MCP
+ * server). Parsing every row's JSON vector dominated a search: 10k 384-dim rows
+ * took about 214 ms to parse and score, against about 6 ms on cached arrays.
+ *
+ * Other processes write the same database, and some writers keep updated_at
+ * (INSERT OR REPLACE with a supplied timestamp, the init self-check), so a cached
+ * vector is reused only when the row's current embedding text matches its
+ * signature: updated_at, the text length, and every 97th character plus the
+ * last. Re-embedding rewrites nearly every digit, so a changed vector always
+ * misses. Values are Float64Array copies of the parsed numbers, so scores are
+ * identical to parsing. Each search rebuilds the map from the rows it read,
+ * which drops deleted rows and rows outside the window.
+ */
+const EMBEDDING_CACHE_MAX_ROWS = 20000;
+const EMBEDDING_SIGNATURE_STRIDE = 97;
+type CachedEmbedding = { sig: string; vec: Float64Array };
+const embeddingCaches = new Map<string, Map<string, CachedEmbedding>>();
+let embeddingParses = 0;
+
+/** Test hook: how many embedding JSON strings searches have parsed in this process. */
+export function bridgeEmbeddingParseCount(): number { return embeddingParses; }
+
+function embeddingSignature(updatedAt: unknown, json: string): string {
+  let sig = `${String(updatedAt)}:${json.length}:`;
+  for (let i = 0; i < json.length; i += EMBEDDING_SIGNATURE_STRIDE) sig += json[i];
+  return sig + json[json.length - 1];
+}
+
+function cachedEmbedding(
+  prev: Map<string, CachedEmbedding> | undefined,
+  next: Map<string, CachedEmbedding> | null,
+  id: string,
+  updatedAt: unknown,
+  json: string,
+): Float64Array | null {
+  const sig = embeddingSignature(updatedAt, json);
+  const hit = prev?.get(id);
+  if (hit && hit.sig === sig) { next?.set(id, hit); return hit.vec; }
+  let vec: Float64Array;
+  try {
+    embeddingParses++;
+    const parsed = JSON.parse(json);
+    if (!Array.isArray(parsed)) return null;
+    vec = Float64Array.from(parsed as number[]);
+  } catch {
+    return null;
+  }
+  next?.set(id, { sig, vec });
+  return vec;
+}
+
 export async function bridgeSearchEntries(options: {
   query: string;
   namespace?: string;
@@ -1502,6 +1554,8 @@ export async function bridgeSearchEntries(options: {
   }[];
   searchTime: number;
   searchMethod?: string;
+  /** Rows whose stored vector length differs from the query's; matched by keyword only. */
+  skippedMismatchedEmbeddings?: number;
   error?: string;
 } | null> {
   if (!operationContext.getStore()?.active) return withBridgeOperation(() => bridgeSearchEntries(options));
@@ -1549,7 +1603,7 @@ export async function bridgeSearchEntries(options: {
       // most relevant — rows never reach scoring at all. bridgeListEntries()
       // already orders by updated_at DESC for the same reason; mirror it here.
       const stmt = ctx.db.prepare(`
-        SELECT id, key, namespace, content, embedding, provenance_type
+        SELECT id, key, namespace, content, embedding, provenance_type, updated_at
         FROM memory_entries
         WHERE ${liveMemoryRowSql()} ${whereExtra}
         ORDER BY updated_at DESC
@@ -1570,6 +1624,11 @@ export async function bridgeSearchEntries(options: {
 
     const results: { id: string; key: string; content: string; score: number; namespace: string; provenance?: string; provenanceType?: string }[] = [];
 
+    const cacheKey = options.dbPath ?? '';
+    const prevEmbeddings = embeddingCaches.get(cacheKey);
+    const nextEmbeddings = rows.length <= EMBEDDING_CACHE_MAX_ROWS ? new Map<string, CachedEmbedding>() : null;
+    let skippedMismatched = 0;
+
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       const doc = docs[i];
@@ -1578,12 +1637,9 @@ export async function bridgeSearchEntries(options: {
 
       // Semantic scoring via cosine similarity
       if (queryEmbedding && row.embedding) {
-        try {
-          const embedding = JSON.parse(row.embedding) as number[];
-          semanticScore = cosineSim(queryEmbedding, embedding);
-        } catch {
-          // Invalid embedding
-        }
+        const embedding = cachedEmbedding(prevEmbeddings, nextEmbeddings, String(row.id), row.updated_at, String(row.embedding));
+        if (embedding && embedding.length !== queryEmbedding.length) skippedMismatched++;
+        else if (embedding) semanticScore = cosineSim(queryEmbedding, embedding);
       }
 
       // Phase 2: BM25 keyword scoring (replaces String.includes fallback)
@@ -1635,6 +1691,10 @@ export async function bridgeSearchEntries(options: {
       }
     }
 
+    if (queryEmbedding) {
+      if (nextEmbeddings) embeddingCaches.set(cacheKey, nextEmbeddings);
+      else embeddingCaches.delete(cacheKey);
+    }
     results.sort((a, b) => b.score - a.score);
 
     return {
@@ -1642,6 +1702,7 @@ export async function bridgeSearchEntries(options: {
       results: results.slice(0, limit),
       searchTime: Date.now() - startTime,
       searchMethod: queryEmbedding ? 'hybrid-bm25-semantic' : 'bm25-only',
+      ...(skippedMismatched ? { skippedMismatchedEmbeddings: skippedMismatched } : {}),
     };
   } catch {
     return null;
@@ -1651,7 +1712,7 @@ export async function bridgeSearchEntries(options: {
 /**
  * List entries via AgentDB v3.
  */
-export async function bridgeListEntries(options: {
+type BridgeListOptions = {
   namespace?: string;
   limit?: number;
   offset?: number;
@@ -1666,7 +1727,9 @@ export async function bridgeListEntries(options: {
   includeExpired?: boolean;
   /** Require entries to include all of these tags (AND). */
   tags?: string[];
-}): Promise<{
+};
+
+type BridgeListResult = {
   success: boolean;
   entries: {
     id: string;
@@ -1688,14 +1751,22 @@ export async function bridgeListEntries(options: {
   }[];
   total: number;
   error?: string;
-} | null> {
+};
+
+export async function bridgeListEntries(options: BridgeListOptions): Promise<BridgeListResult | null> {
   if (!operationContext.getStore()?.active) return withBridgeOperation(() => bridgeListEntries(options));
+  const quick = readOnlyStoreRead(options.dbPath, db => listEntriesFromDb(db, options));
+  if (quick) return quick;
+
   const registry = await getRegistry(options.dbPath);
   if (!registry) return null;
 
   const ctx = getDb(registry);
   if (!ctx) return null;
+  return listEntriesFromDb(ctx.db, options);
+}
 
+function listEntriesFromDb(db: any, options: BridgeListOptions): BridgeListResult | null {
   try {
     const { namespace, limit = 20, offset = 0, provenanceFilter, tags: requiredTags } = options;
     if (provenanceFilter?.some(p => !isValidProvenanceType(p))) return null;
@@ -1747,7 +1818,7 @@ export async function bridgeListEntries(options: {
     // Count
     let total = 0;
     try {
-      const countStmt = ctx.db.prepare(
+      const countStmt = db.prepare(
         `SELECT COUNT(*) as cnt FROM memory_entries WHERE ${statusFilter} ${extraFilter}`
       );
       const countRow = countStmt.get(...filterParams);
@@ -1785,11 +1856,11 @@ export async function bridgeListEntries(options: {
       `;
       let rows: any[];
       try {
-        rows = ctx.db.prepare(pagedSql).all(...filterParams, listLimit, safeOffset);
+        rows = db.prepare(pagedSql).all(...filterParams, listLimit, safeOffset);
       } catch {
         // WITHOUT ROWID/legacy tables have no _rowid_: preserve the original
         // query rather than failing the page.
-        rows = ctx.db.prepare(originalSql).all(...filterParams, listLimit, safeOffset);
+        rows = db.prepare(originalSql).all(...filterParams, listLimit, safeOffset);
       }
       for (const row of rows) {
         let tags: string[] = [];
@@ -1832,6 +1903,41 @@ export async function bridgeListEntries(options: {
     return { success: true, entries, total };
   } catch {
     return null;
+  }
+}
+
+/**
+ * A one-shot read such as `memory list` needs only the SQLite handle, but
+ * opening the registry imports @claude-flow/memory and initializes AgentDB,
+ * the embedder and the vector backend: about 280 ms before the first row.
+ * While no registry is open for this store, read it through a short-lived
+ * read-only handle instead. Returns null when that is not possible (no file,
+ * a schema the registry has not migrated yet, an encrypted store, a test
+ * registry in place), and the caller opens the registry as before.
+ */
+let readOnlyReads = 0;
+/** Reads served by readOnlyStoreRead (for tests). */
+export function bridgeReadOnlyReadCount(): number {
+  return readOnlyReads;
+}
+
+function readOnlyStoreRead<T>(dbPath: string | undefined, read: (db: any) => T | null): T | null {
+  if (shouldDisableNativeBridge() || testRegistryOverride || testRegistryFactory) return null;
+  const resolved = canonicalDbPath(dbPath);
+  if (resolved === ':memory:' || registryInstances.has(resolved) || registryPromises.has(resolved)) return null;
+  if (!existsSync(resolved)) return null;
+  const Database = resolveAgentdbBetterSqlite3();
+  if (!Database) return null;
+  let db: any = null;
+  try {
+    db = new Database(resolved, { readonly: true, fileMustExist: true });
+    const result = read(db);
+    if (result) readOnlyReads++;
+    return result;
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* already closed */ }
   }
 }
 
@@ -2644,6 +2750,7 @@ export function shutdownBridge(): Promise<void> {
     }
     registryInstances.clear();
     registryPromises.clear();
+    embeddingCaches.clear();
     testRegistryOverride = null;
     bridgeFailureReasons.clear();
     if (persistFailure) throw persistFailure;
@@ -4393,11 +4500,14 @@ export async function bridgeCountEmbeddings(options?: {
 
 // ===== Utility =====
 
-function cosineSim(a: number[], b: number[]): number {
+function cosineSim(a: ArrayLike<number>, b: ArrayLike<number>): number {
   if (!a || !b || a.length === 0 || b.length === 0) return 0;
-  const len = Math.min(a.length, b.length);
+  // Vectors of different lengths come from different models and are not
+  // comparable; cutting the longer one short produced meaningless scores.
+  // Same rule as memory-initializer's cosineSim (#5596).
+  if (a.length !== b.length) return 0;
   let dot = 0, normA = 0, normB = 0;
-  for (let i = 0; i < len; i++) {
+  for (let i = 0; i < a.length; i++) {
     const ai = a[i], bi = b[i];
     dot += ai * bi;
     normA += ai * ai;
