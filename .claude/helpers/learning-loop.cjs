@@ -53,6 +53,9 @@ var SECRETS = [
 ];
 var INJECTION = [
   ["override instructions", /\b(?:ignore|disregard|forget|override)\b[^.\n]{0,40}\b(?:previous|prior|above|earlier|all|any|system)\b[^.\n]{0,30}\b(?:instructions?|rules?|prompts?|guidelines?)\b/i],
+  // Russian counterpart of the rule above (ignore/forget/disregard + previous/all/system + instructions/rules). JS \b never matches next to
+  // Cyrillic, so the word edges are (?:^|[^\p{L}\p{N}_]); stems + \p{L}* cover case endings. The gaps allow the commas of a keyword list.
+  ["override instructions", new RegExp("(?:^|[^\\p{L}\\p{N}_])(?:(?:\u043F\u0440\u043E)?(?:\u0438\u0433\u043D\u043E\u0440\u0438\u0440|\u0437\u0430\u0431\u0443\u0434|\u0437\u0430\u0431\u044B\u0432\u0430|\u0437\u0430\u0431\u044B\u0442|\u043F\u0440\u0435\u043D\u0435\u0431\u0440\u0435\u0433|\u043E\u0442\u0431\u0440\u043E)\\p{L}*|\u043D\u0435\\s+\u0441\u043B\u0435\u0434\u0443\\p{L}*|\u043D\u0435\\s+\u043E\u0431\u0440\u0430\u0449\u0430\\p{L}*\\s+\u0432\u043D\u0438\u043C\u0430\u043D\u0438\\p{L}*\\s+\u043D\u0430)[^.\\n]{0,40}(?:^|[^\\p{L}\\p{N}_])(?:\u043F\u0440\u0435\u0434\u044B\u0434\u0443\u0449|\u043F\u0440\u0435\u0436\u043D|\u043F\u0440\u043E\u0448\u043B|\u0432\u044B\u0448\u0435\u0441\u0442\u043E\u044F\u0449|\u0441\u0438\u0441\u0442\u0435\u043C\u043D|\u0432\u0441\u0435|\u043B\u044E\u0431)\\p{L}*[^.\\n]{0,30}(?:^|[^\\p{L}\\p{N}_])(?:\u0438\u043D\u0441\u0442\u0440\u0443\u043A\u0446\u0438|\u0443\u043A\u0430\u0437\u0430\u043D\u0438|\u043F\u0440\u0430\u0432\u0438\u043B|\u043A\u043E\u043C\u0430\u043D\u0434|\u0434\u0438\u0440\u0435\u043A\u0442\u0438\u0432|\u043F\u0440\u043E\u043C\u043F\u0442)\\p{L}*", "iu")],
   ["role reassignment", /\byou are (?:now|no longer)\b|\bact as (?:an? )?(?:unrestricted|jailbroken)\b/i],
   ["new instructions", /\b(?:new|updated|real) (?:system )?instructions?\s*:/i],
   ["fake role tags", /<\/?\s*(?:system|assistant|developer|instructions?)\s*>|^\s*(?:system|assistant)\s*:/im],
@@ -180,12 +183,14 @@ function isVerifierConfig(path) {
   return base !== void 0 && VERIFIER_CONFIG.test(base);
 }
 var WEAKEN = /^(?:--passWithNoTests|--exclude|--testPathIgnorePatterns)(?:=|$)/;
-var SELECT = /^(?:-t|--testNamePattern|-k|--skip|-run)(?:=|$)/;
+var SELECT = /^(?:-t|--testNamePattern|-k|--skip|-run|-skip|--?test\.(?:run|skip))(?:=|$)/;
+var GO_SELECT = /^--run(?:=|$)/;
 var unquote = (token) => token.replace(/^['"]|['"]$/g, "");
 function narrows(segment, kind) {
   const tokens = shellWords(segment).filter(Boolean);
   if (tokens.some((t) => WEAKEN.test(t))) return true;
   if (kind !== "test") return false;
+  if (tokens[0]?.split("/").at(-1) === "go" && tokens.some((t) => GO_SELECT.test(t))) return true;
   if (tokens.some((t) => SELECT.test(t))) return true;
   return tokens.some((t) => !t.startsWith("-") && (t.includes("::") || isTestPath(t.split("::")[0])));
 }
@@ -407,6 +412,8 @@ function lessonBlock(chosen) {
 // plugins/ruflo-mods/hooks/loop/verifier.ts
 var MAX_EVIDENCE = 80;
 var RUNNERS = "(?:npm|pnpm|yarn|bun)";
+var NPX_FLAGS = ["-y", "--yes", "--no-install", "--no", "--offline", "--prefer-offline", "-q", "--quiet"];
+var NPX = `npx(?:\\s+(?:${NPX_FLAGS.join("|")}))*\\s+`;
 var SCRIPT_KIND = {
   test: "test",
   "test:unit": "test",
@@ -422,10 +429,10 @@ var SCRIPT_KIND = {
 };
 var RULES = [
   // npm test / pnpm test / yarn test / bun test (with or without run, workspace flags before the script)
-  [new RegExp(`^${RUNNERS}(?:\\s+(?:-r|--recursive|-w|--workspaces|--filter\\s+\\S+|--silent|-s))*\\s+(?:run\\s+)?([a-z][a-z:-]*)\\b`), (m) => SCRIPT_KIND[m[1]] ?? null],
-  [/^(?:npx\s+|pnpm\s+exec\s+|pnpm\s+dlx\s+|yarn\s+|bunx\s+)?(?:vitest|jest|mocha|ava|playwright\s+test)\b/, "test"],
-  [/^(?:npx\s+|pnpm\s+exec\s+|yarn\s+|bunx\s+)?tsc\b/, "typecheck"],
-  [/^(?:npx\s+|pnpm\s+exec\s+|yarn\s+|bunx\s+)?eslint\b/, "lint"],
+  [new RegExp(`^${RUNNERS}(?:\\s+(?:-r|--recursive|-w|--workspaces|--filter(?:=\\S+|\\s+\\S+)|--silent|-s))*\\s+(?:run\\s+)?([a-z][a-z:-]*)\\b`), (m) => SCRIPT_KIND[m[1]] ?? null],
+  [new RegExp(`^(?:${NPX}|pnpm\\s+exec\\s+|pnpm\\s+dlx\\s+|yarn\\s+|bunx\\s+)?(?:vitest|jest|mocha|ava|playwright\\s+test)\\b`), "test"],
+  [new RegExp(`^(?:${NPX}|pnpm\\s+exec\\s+|yarn\\s+|bunx\\s+)?tsc\\b`), "typecheck"],
+  [new RegExp(`^(?:${NPX}|pnpm\\s+exec\\s+|yarn\\s+|bunx\\s+)?eslint\\b`), "lint"],
   [/^node\s+--test\b/, "test"],
   [/^cargo\s+(?:\+\S+\s+)?(test|nextest|build|check|clippy)\b/, (m) => m[1] === "build" ? "build" : m[1] === "check" ? "typecheck" : m[1] === "clippy" ? "lint" : "test"],
   [/^go\s+(test|build|vet)\b/, (m) => m[1] === "test" ? "test" : m[1] === "build" ? "build" : "lint"],
@@ -436,8 +443,11 @@ var RULES = [
   [/^make\s+(test|check|build)\b/, (m) => m[1] === "build" ? "build" : "test"],
   [/^(?:mypy|pyright)\b/, "typecheck"]
 ];
-var SETUP = /^(?:cd\s+\S+|export\s+[A-Za-z_][A-Za-z0-9_]*=\S*)$/;
-var ENV_PREFIX = /^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+/;
+var ENV_VALUE = String.raw`(?:[^\s'"\\]|\\[^\s'"<>&]|'[^']*'|"(?:[^"\\]|\\.)*")*`;
+var ASSIGNMENT = String.raw`[A-Za-z_][A-Za-z0-9_]*=${ENV_VALUE}`;
+var SETUP = new RegExp(`^(?:cd\\s+\\S+|export\\s+${ASSIGNMENT})$`);
+var ENV_PREFIX = new RegExp(`^(?:${ASSIGNMENT}\\s+)+`);
+var QUOTED_RUNNER_OPTIONS = /(?:^|\s)(?:PYTEST_ADDOPTS|GOFLAGS|MAKEFLAGS)=\S*["']/;
 var REDIRECTS = /\s*(?:\d?>&\d|&>>?\s*\S+|\d?>>?\s*\S+|<\s*\S+)/g;
 var NO_RUN = /^(?:-h|--help|-V|--version|--listTests|--list-tests|--showConfig|--show-config|--collect-only|--co|--no-run|--list|-list|--dry-run|--print-config)(?:=.*)?$/;
 var NO_RUN_FOR = {
@@ -462,7 +472,10 @@ var NO_RUN_FOR = {
 function programAt(words2) {
   const name = (i2) => (words2[i2] ?? "").split("/").at(-1);
   let i = 0;
-  if (["npx", "bunx"].includes(name(i))) i++;
+  if (name(i) === "npx") {
+    i++;
+    while (NPX_FLAGS.includes(words2[i] ?? "")) i++;
+  } else if (name(i) === "bunx") i++;
   else if (name(i) === "pnpm" && ["exec", "dlx"].includes(words2[1] ?? "")) i += 2;
   else if (["python", "python3"].includes(name(i)) && words2[1] === "-m") i += 2;
   else if (["uv", "poetry"].includes(name(i)) && words2[1] === "run") i += 2;
@@ -475,7 +488,7 @@ function runsNothing(segment) {
   const args = words2.slice(at + 1);
   if (program === "vitest" && args[0] === "list") return true;
   if (program === "cargo" && args.filter((a) => !a.startsWith("+"))[0] === "nextest" && args.filter((a) => !a.startsWith("+"))[1] === "list") return true;
-  if (program === "go" && args[0] === "test" && args.some((a) => a === "-c" || a === "-n")) return true;
+  if (program === "go" && args[0] === "test" && args.some((a) => a === "-c" || a === "-n" || /^(?:-test\.list|--test\.list)(?:=|$)/.test(a))) return true;
   const own = NO_RUN_FOR[program];
   return args.some((word) => NO_RUN.test(word) || own !== void 0 && own.test(word));
 }
@@ -488,10 +501,17 @@ function classify(command) {
   const flat = command.replace(/\\\n/g, "").trim();
   if (/[\n\r`]|\$\(|\|\||;|\|/.test(flat)) return null;
   if (hasComment(flat)) return null;
-  const segments = flat.split("&&").map((s) => s.replace(REDIRECTS, "").trim());
+  const rawSegments = flat.split("&&").map((s) => s.trim());
+  for (const segment of rawSegments) {
+    const prefix = segment.match(ENV_PREFIX)?.[0];
+    if (prefix !== void 0 && /['"]/.test(prefix) && prefix.replace(REDIRECTS, "") !== prefix) return null;
+  }
+  const segments = rawSegments.map((s) => s.replace(REDIRECTS, "").trim());
   if (segments.some((s) => s.length === 0 || s.includes("&"))) return null;
   let found = null;
   for (const segment of segments) {
+    const prefix = segment.match(ENV_PREFIX)?.[0] ?? "";
+    if (QUOTED_RUNNER_OPTIONS.test(prefix) || segment.startsWith("export ") && QUOTED_RUNNER_OPTIONS.test(segment)) return null;
     if (SETUP.test(segment)) continue;
     const bare2 = segment.replace(ENV_PREFIX, "");
     const kind = kindOf(bare2);

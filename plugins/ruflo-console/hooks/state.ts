@@ -1,5 +1,6 @@
 import type { PluginOptions, Timer } from 'claude-code'
 import { isWindowsPath, trimTrailing } from './data/paths'
+import { isDockColumns } from './dock-width'
 import { guardOptionsOf, type GuardOptions } from './data/wf-alerts'
 import { sessionOptionsOf, type SessionOptions } from './data/sessions-options'
 import { parseFolders, type Folders } from './data/rure-folders'
@@ -285,7 +286,7 @@ export type State = {
   sections: Set<string>
   /** What one-shot entry fields hold while typed (cleared on Enter), by field key. */
   fieldText: Map<string, string>
-  /** The dock width asked for (RUFLO_CONSOLE_COLUMNS, 40 to 400); 0 leaves the engine's share. A request: a dragged width wins. */
+  /** The dock width asked for (RUFLO_CONSOLE_COLUMNS, 40 to 400); 0 leaves the engine's share. The person's own choice (/ruflo width) is stored and comes back; this env var wins for the session. */
   dockColumns: number
   pane: { isOpen: boolean; isShown: boolean; isFocused: boolean; columns: number; rows: number; placement: 'dock' | 'inline'; isClosedByPerson: boolean; autoTried: boolean; autoReason: string; /** When the pane last opened: the BBS boot screen plays from here. */ bootAtMs: number; /** When the boot ended: the menu's entry plays from here (0: not yet). */ menuAtMs: number; /** When the page was last switched: its title strikes in from here (0: not since the pane opened). */ viewAtMs: number }
   /** The size of each Raster as last mounted, by key: a blit of any other size is refused, so none is sent. Empty where the surface draws Svg. */
@@ -348,7 +349,7 @@ export type State = {
   /** The Self-Evolution view: the flywheel files as last read, and what its checks answered. */
   evolve: EvolveState
   /** The Dev Tools view: what is typed in its fields (its runs share the lab result panel, ids dt-*). */
-  devtools: { fields: DevFields; /** Whether tmux is on this machine, from a probe when the Sandbox page opens. */ tmux: 'unknown' | 'present' | 'missing' }
+  devtools: { fields: DevFields; /** Whether tmux is on this machine, from a probe when the Sandbox page opens. */ tmux: 'unknown' | 'present' | 'missing'; /** Whether @ruvector/rvagent-wasm is installed, from a probe when Dev Tools opens (ADR-532). */ rvagentWasm: 'unknown' | 'present' | 'missing' }
   timers: Map<string, Timer>
   stats: { renders: number[]; refreshes: number[]; frames: number[] }
   /** The Workflows page: the last read of Claude Code's run folders, the cursor, the inspector tab (wf-state.ts). */
@@ -432,7 +433,7 @@ export function newState(raw: PluginOptions | undefined): State {
     auto: emptyAuto(),
     vector: emptyVector(),
     evolve: emptyEvolve(),
-    devtools: { fields: emptyFields(), tmux: 'unknown' },
+    devtools: { fields: emptyFields(), tmux: 'unknown', rvagentWasm: 'unknown' },
     timers: new Map(),
     stats: { renders: [], refreshes: [], frames: [] },
     wf: emptyWf(),
@@ -450,16 +451,15 @@ export function push<T>(series: T[], value: T, max = 120): void {
 }
 
 /** What is written to `$.store`: the person's choices only. */
-export type Persisted = { view: ViewId; isClosedByPerson: boolean }
+export type Persisted = { view: ViewId; isClosedByPerson: boolean; /** The dock width the person chose (/ruflo width), 40 to 400; absent for the engine's share. */ dockColumns?: number }
 
 export function restore(state: State, value: unknown): void {
   const held = value !== null && typeof value === 'object' ? (value as Partial<Persisted>) : {}
 
-  if (typeof held.view === 'string' && VIEWS.some(view => view.id === held.view)) {
-    state.view = held.view
-  }
+  if (typeof held.view === 'string' && VIEWS.some(view => view.id === held.view)) state.view = held.view
 
   state.pane.isClosedByPerson = held.isClosedByPerson === true
+  if (state.dockColumns === 0 && isDockColumns(held.dockColumns)) state.dockColumns = held.dockColumns // the env var, read first, wins
 }
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/

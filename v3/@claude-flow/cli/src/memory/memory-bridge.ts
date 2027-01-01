@@ -1556,6 +1556,9 @@ export async function bridgeSearchEntries(options: {
   searchMethod?: string;
   /** Rows whose stored vector length differs from the query's; matched by keyword only. */
   skippedMismatchedEmbeddings?: number;
+  /** #5349: which embedder backend produced the query vector ('mock' when
+   *  no real model was available and the search ran BM25-only). */
+  embeddingBackend?: 'onnx' | 'mock';
   error?: string;
 } | null> {
   if (!operationContext.getStore()?.active) return withBridgeOperation(() => bridgeSearchEntries(options));
@@ -1578,7 +1581,11 @@ export async function bridgeSearchEntries(options: {
     // Generate query embedding — same agentdb-then-local chain as the write
     // path (#3325), so rows embedded by the local fallback are searchable.
     // No vector → keyword (BM25) search only.
-    const queryEmbedding: number[] | null = (await embedForBridge(ctx.agentdb, queryStr)).vector;
+    // #5349: keep the whole embedForBridge result — a null vector is the
+    // mock-backend signal memory_search warns about, so the backend has to
+    // travel with the results instead of being discarded here.
+    const queryEmbed = await embedForBridge(ctx.agentdb, queryStr);
+    const queryEmbedding: number[] | null = queryEmbed.vector;
 
     // better-sqlite3: .prepare().all() returns array of objects
     // ADR-323: compose namespace + provenance filters into one WHERE clause.
@@ -1703,6 +1710,9 @@ export async function bridgeSearchEntries(options: {
       searchTime: Date.now() - startTime,
       searchMethod: queryEmbedding ? 'hybrid-bm25-semantic' : 'bm25-only',
       ...(skippedMismatched ? { skippedMismatchedEmbeddings: skippedMismatched } : {}),
+      // #5349: a vector exists only when a real ONNX model produced it
+      // (embedForBridge accepts nothing else), so null means mock.
+      embeddingBackend: queryEmbedding ? 'onnx' : 'mock',
     };
   } catch {
     return null;
@@ -1967,6 +1977,14 @@ export async function bridgeGetEntry(options: {
   error?: string;
 } | null> {
   if (!operationContext.getStore()?.active) return withBridgeOperation(() => bridgeGetEntry(options));
+  // A one-shot `memory retrieve` needs one row; read it without opening the
+  // registry when none is open (see readOnlyStoreRead). No cache is filled.
+  const quick = readOnlyStoreRead(options.dbPath, db => getEntryFromDb(db, options.key, options.namespace ?? 'default'));
+  if (quick) {
+    return quick.entry
+      ? { success: true, found: true, cacheHit: false, entry: quick.entry }
+      : { success: true, found: false };
+  }
   const registry = await getRegistry(options.dbPath);
   if (!registry) return null;
 
@@ -2002,34 +2020,67 @@ export async function bridgeGetEntry(options: {
       };
     }
 
-    let row: any;
-    try {
-      const stmt = ctx.db.prepare(`
-        SELECT id, key, namespace, content, embedding, access_count, created_at, updated_at, tags, expires_at
-        FROM memory_entries
-        WHERE ${liveMemoryRowSql()} AND key = ? AND namespace = ?
-        LIMIT 1
-      `);
-      row = stmt.get(key, namespace);
-    } catch {
-      return null;
-    }
+    const read = getEntryFromDb(ctx.db, key, namespace);
+    if (!read) return null;
+    if (!read.entry) return { success: true, found: false };
 
-    if (!row) {
-      return { success: true, found: false };
-    }
+    // Phase 2: Populate cache for next read
+    await cacheSet(registry, cacheKey, { ...read.entry, expiresAt: read.expiresAt });
 
-    // #4734: a get is a pure READ. Do not bump access_count or write
-    // last_accessed_at — doing so made every retrieve a writer on the shared
-    // store, contending with real writers under load (and on the sql.js fallback
-    // it rewrote the whole image). accessCount below is display-only, matching
-    // memory-initializer.getEntry; it is not consulted for eviction/decay.
-    let tags: string[] = [];
-    if (row.tags) {
-      try { tags = JSON.parse(row.tags); } catch { /* invalid */ }
-    }
+    return { success: true, found: true, cacheHit: false, entry: read.entry };
+  } catch {
+    return null;
+  }
+}
 
-    const entry = {
+type BridgeEntry = {
+  id: string;
+  key: string;
+  namespace: string;
+  content: string;
+  accessCount: number;
+  createdAt: string;
+  updatedAt: string;
+  hasEmbedding: boolean;
+  tags: string[];
+};
+
+/**
+ * One live row by key and namespace. Returns null when the query fails (for
+ * example a store the registry has not migrated yet), `{}` when no row
+ * matches.
+ */
+function getEntryFromDb(
+  db: any,
+  key: string,
+  namespace: string,
+): { entry?: BridgeEntry; expiresAt?: unknown } | null {
+  let row: any;
+  try {
+    row = db.prepare(`
+      SELECT id, key, namespace, content, embedding, access_count, created_at, updated_at, tags, expires_at
+      FROM memory_entries
+      WHERE ${liveMemoryRowSql()} AND key = ? AND namespace = ?
+      LIMIT 1
+    `).get(key, namespace);
+  } catch {
+    return null;
+  }
+  if (!row) return {};
+
+  // #4734: a get is a pure READ. Do not bump access_count or write
+  // last_accessed_at — doing so made every retrieve a writer on the shared
+  // store, contending with real writers under load (and on the sql.js fallback
+  // it rewrote the whole image). accessCount below is display-only, matching
+  // memory-initializer.getEntry; it is not consulted for eviction/decay.
+  let tags: string[] = [];
+  if (row.tags) {
+    try { tags = JSON.parse(row.tags); } catch { /* invalid */ }
+  }
+
+  return {
+    expiresAt: row.expires_at,
+    entry: {
       id: String(row.id),
       key: row.key || String(row.id),
       namespace: row.namespace || 'default',
@@ -2039,15 +2090,8 @@ export async function bridgeGetEntry(options: {
       updatedAt: row.updated_at || new Date().toISOString(),
       hasEmbedding: !!(row.embedding && String(row.embedding).length > 10),
       tags,
-    };
-
-    // Phase 2: Populate cache for next read
-    await cacheSet(registry, cacheKey, { ...entry, expiresAt: row.expires_at });
-
-    return { success: true, found: true, cacheHit: false, entry };
-  } catch {
-    return null;
-  }
+    },
+  };
 }
 
 /**

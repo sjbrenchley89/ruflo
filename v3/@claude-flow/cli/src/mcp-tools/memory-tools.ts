@@ -11,6 +11,7 @@
  */
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { secretNamesIn } from './secret-screen.js';
 import { homedir } from 'os';
 import { basename, dirname, join, resolve } from 'path';
 import { containedReadPath, containedWritePath, dbPathError, isLocalCliCall } from './path-containment.js';
@@ -42,6 +43,14 @@ interface LegacyMemoryStore {
 const MEMORY_DIR = '.swarm';
 const LEGACY_MEMORY_FILE = 'store.json';
 const LEGACY_MEMORY_DIR = '.claude-flow/memory';
+
+/**
+ * #5349: the warning `memory_search` attaches while the embedder backend is
+ * `mock`. Same wording as `embeddings_status` (embeddings-tools.ts) so the
+ * two tools never disagree about what the fallback means.
+ */
+const MOCK_EMBEDDING_WARNING =
+  'Hash fallback is active. Similarity scores are deterministic but not semantically meaningful.';
 
 /**
  * #3196: allow an MCP caller to select the same explicit store the CLI accepts
@@ -691,6 +700,8 @@ export const memoryTools: MCPTool[] = [
           backend: await describeBackend(),
           storeTime: `${duration.toFixed(2)}ms`,
           error: result.error,
+          // #2968: acknowledge a write without hiding a backend durability warning.
+          ...(result.persistWarning ? { persistWarning: result.persistWarning } : {}),
           // #3325: why hasEmbedding is false, when the bridge could not embed.
           ...(result.embeddingError ? { embeddingError: result.embeddingError } : {}),
         };
@@ -741,6 +752,22 @@ export const memoryTools: MCPTool[] = [
       try {
         const result = await getEntry({ key, namespace, dbPath });
 
+        // #5662: a failed or refused read is not a missing key. Without this,
+        // a store that could not be read safely (e.g. active native WAL
+        // sidecar refusal from #2735) came back as a plain `found: false`
+        // miss with no error, indistinguishable from an absent key.
+        if (result.success === false) {
+          return {
+            success: false,
+            key,
+            namespace,
+            ...scopeInfo,
+            value: null,
+            found: false,
+            error: result.error || 'getEntry reported failure',
+          };
+        }
+
         if (result.found && result.entry) {
           // Try to parse JSON value
           let value: unknown = result.entry.content;
@@ -774,8 +801,10 @@ export const memoryTools: MCPTool[] = [
         };
       } catch (error) {
         return {
+          success: false,
           key,
           namespace,
+          ...scopeInfo,
           value: null,
           found: false,
           error: error instanceof Error ? error.message : 'Unknown error',
@@ -860,6 +889,10 @@ export const memoryTools: MCPTool[] = [
         // detect at runtime and gracefully fall through to plain semantic
         // search with an explicit fallback note.
         let smartFallbackReason: string | undefined;
+        // #5349: the embedder backend behind the raw searches (captured
+        // inside rawSearch below, once per query variant) — the smart
+        // response warns when memory runs on the mock embedder.
+        let searchEmbeddingBackend: 'onnx' | 'mock' | undefined;
         if (input.smart) {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           let memMod: any;
@@ -883,6 +916,9 @@ export const memoryTools: MCPTool[] = [
                 provenanceFilter,
                 dbPath,
               });
+              // #5349: capture the embedder backend behind this variant so
+              // the smart response can warn when memory runs on mock.
+              if (r.embeddingBackend) searchEmbeddingBackend = r.embeddingBackend;
               return {
                 results: r.results.map(e => ({
                   // #2271: searchEntries() truncates ids to 12 chars ("entry_" +
@@ -939,6 +975,7 @@ export const memoryTools: MCPTool[] = [
               ...(scopeInfo.scope ? { namespace } : {}),
               searchTime: `${duration.toFixed(2)}ms`,
               backend: 'SmartRetrieval (RRF + MMR + Recency)',
+              ...(searchEmbeddingBackend === 'mock' ? { warning: MOCK_EMBEDDING_WARNING } : {}),
               stats: smartResult.stats,
             };
           }
@@ -1000,6 +1037,7 @@ export const memoryTools: MCPTool[] = [
           ...(scopeInfo.scope ? { namespace } : {}),
           searchTime: `${duration.toFixed(2)}ms`,
           backend: await describeBackend(),
+          ...(result.embeddingBackend === 'mock' ? { warning: MOCK_EMBEDDING_WARNING } : {}),
           ...(smartFallbackReason ? { smartFallback: smartFallbackReason } : {}),
           // Rows embedded by a different model (vector length differs) were
           // scored by keyword only; tell the caller the store is mixed.
@@ -1331,7 +1369,7 @@ export const memoryTools: MCPTool[] = [
 
   {
     name: 'memory_import_claude',
-    description: 'Import Claude Code auto-memory files into AgentDB with ONNX vector embeddings. Reads ~/.claude/projects/*/memory/*.md files, parses YAML frontmatter, splits into sections, and stores with 384-dim embeddings for semantic search. Use allProjects=true to import from ALL Claude projects. Pass projectPath to override cwd-based detection (#1883 — required when Ruflo runs in WSL but Claude Code is on Windows). Pass excludeFilePatterns (glob list) or excludeFiles (absolute path list) to skip voice-load-bearing, PII, or persona-restricted files (#1937). Use when native Read/Write is wrong because you need (a) cross-session retrieval by semantic similarity (vector embeddings) not by file path, (b) namespacing across projects without managing directory layout, or (c) the .swarm/memory.db audit trail. For one-shot file I/O, native Read/Write is fine.',
+    description: 'Import Claude Code auto-memory files into AgentDB with ONNX vector embeddings. Reads ~/.claude/projects/*/memory/*.md files, parses YAML frontmatter, splits into sections, and stores with 384-dim embeddings for semantic search. Use allProjects=true to import from ALL Claude projects. Pass projectPath to override cwd-based detection (#1883 — required when Ruflo runs in WSL but Claude Code is on Windows). Pass excludeFilePatterns (glob list) or excludeFiles (absolute path list) to skip voice-load-bearing, PII, or persona-restricted files (#1937). A note holding a recognisable key or token is not stored; it is listed in skippedSecrets by file and rule name (#5671). Use when native Read/Write is wrong because you need (a) cross-session retrieval by semantic similarity (vector embeddings) not by file path, (b) namespacing across projects without managing directory layout, or (c) the .swarm/memory.db audit trail. For one-shot file I/O, native Read/Write is fine.',
     category: 'memory',
     inputSchema: {
       type: 'object',
@@ -1427,6 +1465,7 @@ export const memoryTools: MCPTool[] = [
       // appears under several project directories.
       const seenContentHashes = new Set<string>();
       let duplicatesSkipped = 0;
+      const skippedSecrets: Array<{ file: string; rules: string[] }> = [];
       const projects = new Set<string>();
 
       for (const memFile of memoryFiles) {
@@ -1442,6 +1481,14 @@ export const memoryTools: MCPTool[] = [
             continue;
           }
           seenContentHashes.add(contentHash);
+
+          // #5671: a note holding a key or token is not stored. The whole file is screened, frontmatter and headings included, because the
+          // name and headings become the entry keys. Only the file and the rule names are reported, never the value.
+          const secretRules = secretNamesIn(content);
+          if (secretRules.length > 0) {
+            skippedSecrets.push({ file: memFile.path, rules: secretRules });
+            continue;
+          }
 
           const frontmatterMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
           let name = memFile.file.replace('.md', '');
@@ -1504,6 +1551,8 @@ export const memoryTools: MCPTool[] = [
         skipped,
         duplicatesSkipped,
         excludedByPattern,
+        // #5671: files left out because they hold a key or token. Not counted in `skipped`: nothing failed.
+        ...(skippedSecrets.length > 0 ? { skippedSecrets } : {}),
         ...(importErrors.length > 0 ? { errors: importErrors } : {}),
         files: memoryFiles.length,
         projects: projects.size,
